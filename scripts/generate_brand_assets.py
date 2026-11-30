@@ -171,24 +171,24 @@ def generate_brand_icons():
                 px[x, y] = (r, g, b, 0)
     tight = crop_to_content(transparent)
 
-    # Main icon (transparent RGBA, slightly zoomed out with clean margin)
-    icon_1024 = place_centered(tight, 1024, 0.78)
+    # Main icon (transparent RGBA, zoomed out 30% for generous breathing room)
+    icon_1024 = place_centered(tight, 1024, 0.55)
     icon_1024.save(os.path.join(ASSETS_DIR, "icon.png"), "PNG")
 
-    # Android adaptive foreground: 0.51 canvas (~15% zoomed out within 66% safe zone)
-    fg_1024 = place_centered(tight, 1024, 0.51)
+    # Android adaptive foreground: 0.37 canvas (zoomed out 30% inside adaptive safe zone)
+    fg_1024 = place_centered(tight, 1024, 0.37)
     fg_1024.save(os.path.join(ASSETS_DIR, "android-icon-foreground.png"), "PNG")
 
     # Android adaptive background (warm cream matching Light Skeuomorphic theme)
     bg_1024 = Image.new("RGBA", (1024, 1024), (253, 249, 241, 255))
     bg_1024.save(os.path.join(ASSETS_DIR, "android-icon-background.png"), "PNG")
 
-    # Line-art cutout monochrome icon (prevents grey blob under Android Themed Icons)
-    mono_1024 = build_monochrome_stencil(1024, 0.51)
+    # Line-art cutout monochrome icon (matching 0.37 zoom-out inside adaptive safe zone)
+    mono_1024 = build_monochrome_stencil(1024, 0.37)
     mono_1024.save(os.path.join(ASSETS_DIR, "android-icon-monochrome.png"), "PNG")
 
     # Splash icon (transparent centered notebook & pencil)
-    splash_1024 = place_centered(tight, 1024, 0.62)
+    splash_1024 = place_centered(tight, 1024, 0.48)
     splash_1024.save(os.path.join(ASSETS_DIR, "splash-icon.png"), "PNG")
 
     # Export clean DPI splash bitmaps so Android splash never uses default geometric keylines
@@ -204,7 +204,7 @@ def generate_brand_icons():
     for folder, sz in splash_sizes.items():
         dpath = os.path.join(android_res, folder)
         os.makedirs(dpath, exist_ok=True)
-        resized_splash = place_centered(tight, sz, 0.68)
+        resized_splash = place_centered(tight, sz, 0.52)
         resized_splash.save(os.path.join(dpath, "splashscreen_logo.png"), "PNG")
 
     # Export density mipmaps (.webp) cleanly matching Expo adaptive & legacy launcher scales

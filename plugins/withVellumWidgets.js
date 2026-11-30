@@ -1134,11 +1134,20 @@ subprojects { subproject ->
       const proguardFile = path.join(androidRoot, 'app/proguard-rules.pro');
       if (fs.existsSync(proguardFile)) {
         const pg = fs.readFileSync(proguardFile, 'utf8');
-        if (!pg.includes('com.vellum.app.widgets')) {
-          fs.writeFileSync(
-            proguardFile,
-            `${pg.trimEnd()}\n-keep class com.vellum.app.widgets.** { *; }\n-keepclassmembers class com.vellum.app.widgets.** { *; }\n-keep class com.vellum.app.security.** { *; }\n-keep class com.vellum.app.autofill.** { *; }\n-keep class com.vellum.app.sync.** { *; }\n-keep class com.vellum.app.MySpaceNativePackage { *; }\n`,
-          );
+        const requiredRules = [
+          '-keep class com.vellum.app.widgets.** { *; }',
+          '-keepclassmembers class com.vellum.app.widgets.** { *; }',
+          '-keep class com.vellum.app.security.** { *; }',
+          '-keep class com.vellum.app.autofill.** { *; }',
+          '-keep class com.vellum.app.sync.** { *; }',
+          '-keep class com.vellum.app.MySpaceNativePackage { *; }',
+          '-keep class androidx.work.** { *; }',
+          '-keep class * extends androidx.room.RoomDatabase { *; }',
+          '-keep class androidx.startup.** { *; }',
+        ];
+        const missing = requiredRules.filter((r) => !pg.includes(r));
+        if (missing.length > 0) {
+          fs.writeFileSync(proguardFile, `${pg.trimEnd()}\n${missing.join('\n')}\n`);
         }
       }
 
