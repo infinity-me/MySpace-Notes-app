@@ -103,6 +103,20 @@ export function computeWordCount(doc: RichDocument): number {
   return total;
 }
 
+export const DOUBLE_TAP_WINDOW_MS = 350;
+
+export function shouldStartNoteReadOnly(noteId?: string | null): boolean {
+  return Boolean(noteId && noteId.trim().length > 0);
+}
+
+export function isDoubleTapHit(
+  lastTapMs: number,
+  nowMs: number,
+  thresholdMs: number = DOUBLE_TAP_WINDOW_MS,
+): boolean {
+  return lastTapMs > 0 && nowMs - lastTapMs >= 0 && nowMs - lastTapMs <= thresholdMs;
+}
+
 export function computeExcerpt(doc: RichDocument, maxLength = 220): string {
   const plain = documentToPlainText(doc).replace(/\s+/g, ' ').trim();
   if (plain.length <= maxLength) return plain;

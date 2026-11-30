@@ -305,6 +305,11 @@ import {
   getNotesCountsSummary,
   queryNoteListItems,
 } from '../db/notesRepo';
+import {
+  DOUBLE_TAP_WINDOW_MS,
+  isDoubleTapHit,
+  shouldStartNoteReadOnly,
+} from '../utils/richText';
 
 describe('MySpace Round 2 — Core Fixes & Features', () => {
   beforeEach(() => {
@@ -616,5 +621,16 @@ describe('MySpace Round 2 — Core Fixes & Features', () => {
     if (grouped[2].kind === 'single') {
       expect(grouped[2].entry.id).toBe('gh1');
     }
+  });
+
+  test('12. Saved notes default to Read mode and unlock Write mode on double-tap within window', () => {
+    expect(shouldStartNoteReadOnly('note_existing_1')).toBe(true);
+    expect(shouldStartNoteReadOnly(undefined)).toBe(false);
+    expect(shouldStartNoteReadOnly('')).toBe(false);
+
+    expect(isDoubleTapHit(0, 1000)).toBe(false);
+    expect(isDoubleTapHit(1000, 1000 + 180)).toBe(true);
+    expect(isDoubleTapHit(1000, 1000 + DOUBLE_TAP_WINDOW_MS)).toBe(true);
+    expect(isDoubleTapHit(1000, 1000 + DOUBLE_TAP_WINDOW_MS + 1)).toBe(false);
   });
 });

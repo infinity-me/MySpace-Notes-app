@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Linking,
   Modal,
@@ -49,7 +49,7 @@ import {
   RichBlockType,
   TextAlign,
 } from '../../types/models';
-import { createBlock, blockPlainText } from '../../utils/richText';
+import { blockPlainText, createBlock, isDoubleTapHit } from '../../utils/richText';
 import { resolveFontFamily } from '../../theme/tokens';
 import { useTheme } from '../../theme/ThemeContext';
 import { MorphSurface } from '../common/MorphSurface';
@@ -65,6 +65,8 @@ interface RichEditorProps {
   onUndo: () => void;
   onRedo: () => void;
   accentColor: string;
+  readOnly?: boolean;
+  onRequestEdit?: () => void;
 }
 
 const HIGHLIGHT_COLORS = [undefined, '#FFF3B0', '#D8F3DC', '#DCE8FF', '#FFD6E0', '#EADCF8'];
@@ -189,6 +191,8 @@ export function RichEditor({
   onUndo,
   onRedo,
   accentColor,
+  readOnly = false,
+  onRequestEdit,
 }: RichEditorProps) {
   const { tokens } = useTheme();
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(
@@ -203,6 +207,46 @@ export function RichEditor({
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const inputRefs = useRef<Record<string, React.ComponentRef<typeof TextInput> | null>>({});
+  const lastReadTapRef = useRef<number>(0);
+  const pendingFocusIdRef = useRef<string | null>(null);
+
+  const handleReadTap = (targetId?: string) => {
+    const now = Date.now();
+    if (isDoubleTapHit(lastReadTapRef.current, now)) {
+      lastReadTapRef.current = 0;
+      pendingFocusIdRef.current = targetId ?? blocks[0]?.id ?? null;
+      onRequestEdit?.();
+    } else {
+      lastReadTapRef.current = now;
+    }
+  };
+
+  useEffect(() => {
+    if (readOnly || !pendingFocusIdRef.current) return;
+    const req = pendingFocusIdRef.current;
+    pendingFocusIdRef.current = null;
+    if (req === '__TAIL__') {
+      const last = blocks[blocks.length - 1];
+      if (last && blockPlainText(last) === '' && last.type === 'paragraph') {
+        setFocusedBlockId(last.id);
+        setTimeout(() => {
+          inputRefs.current[last.id]?.focus();
+        }, 60);
+      } else {
+        const nb = createBlock('paragraph', '');
+        onChangeBlocks([...blocks, nb], false);
+        setTimeout(() => {
+          setFocusedBlockId(nb.id);
+          inputRefs.current[nb.id]?.focus();
+        }, 80);
+      }
+      return;
+    }
+    setFocusedBlockId(req);
+    setTimeout(() => {
+      inputRefs.current[req]?.focus();
+    }, 60);
+  }, [readOnly, blocks, onChangeBlocks]);
 
   const activeBlock = useMemo(
     () => blocks.find((b) => b.id === focusedBlockId) ?? blocks[0],
@@ -412,8 +456,9 @@ export function RichEditor({
 
   return (
     <View style={styles.root}>
-      {/* Formatting Toolbar (clean, compact, contextual) */}
-      <MorphSurface variant="pill" noPadding style={styles.toolbarWrap}>
+      {/* Formatting Toolbar (shown only in Write mode) */}
+      {!readOnly && (
+        <MorphSurface variant="pill" noPadding style={styles.toolbarWrap}>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -736,7 +781,8 @@ export function RichEditor({
             </View>
           </View>
         )}
-      </MorphSurface>
+        </MorphSurface>
+      )}
 
       {/* Blocks Canvas */}
       <View style={styles.blocksArea}>
@@ -745,8 +791,11 @@ export function RichEditor({
             return (
               <Pressable
                 key={block.id}
+                onPress={() => {
+                  if (readOnly) handleReadTap(blocks[0]?.id);
+                }}
                 onLongPress={() => {
-                  if (blocks.length > 1) {
+                  if (!readOnly && blocks.length > 1) {
                     onChangeBlocks(
                       blocks.filter((b) => b.id !== block.id),
                       true,
@@ -835,6 +884,10 @@ export function RichEditor({
               {block.type === 'checklist' && (
                 <Pressable
                   onPress={() => {
+                    if (readOnly) {
+                      handleReadTap(block.id);
+                      return;
+                    }
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                     updateBlock(
                       block.id,
@@ -865,37 +918,55 @@ export function RichEditor({
               )}
 
               <View style={{ flex: 1 }}>
-                <TextInput
-                  ref={(r) => {
-                    inputRefs.current[block.id] = r;
-                  }}
-                  multiline
-                  scrollEnabled={false}
-                  value={hasInlineFormatting ? undefined : plain}
-                  onChangeText={(txt) => handleTextChange(block, txt)}
-                  onFocus={() => setFocusedBlockId(block.id)}
-                  onSelectionChange={(e) => {
-                    if (focusedBlockId === block.id) {
-                      setSelection(e.nativeEvent.selection);
+                {readOnly ? (
+                  <Pressable onPress={() => handleReadTap(block.id)} style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        textStyle,
+                        plain === '' ? { color: `${baseTextColor}55` } : null,
+                      ]}
+                    >
+                      {hasInlineFormatting
+                        ? renderFormattedChildren(block, textStyle)
+                        : plain ||
+                          (blocks.length === 1
+                            ? 'Double-tap anywhere in text to write…'
+                            : ' ')}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <TextInput
+                    ref={(r) => {
+                      inputRefs.current[block.id] = r;
+                    }}
+                    multiline
+                    scrollEnabled={false}
+                    value={hasInlineFormatting ? undefined : plain}
+                    onChangeText={(txt) => handleTextChange(block, txt)}
+                    onFocus={() => setFocusedBlockId(block.id)}
+                    onSelectionChange={(e) => {
+                      if (focusedBlockId === block.id) {
+                        setSelection(e.nativeEvent.selection);
+                      }
+                    }}
+                    onKeyPress={(e) => handleKeyPress(block, e.nativeEvent.key)}
+                    placeholder={
+                      blocks.length === 1 && plain === ''
+                        ? 'Start writing freely…'
+                        : block.type === 'h1'
+                        ? 'Heading 1'
+                        : block.type === 'h2'
+                        ? 'Heading 2'
+                        : block.type === 'checklist'
+                        ? 'Checklist item'
+                        : ''
                     }
-                  }}
-                  onKeyPress={(e) => handleKeyPress(block, e.nativeEvent.key)}
-                  placeholder={
-                    blocks.length === 1 && plain === ''
-                      ? 'Start writing freely…'
-                      : block.type === 'h1'
-                      ? 'Heading 1'
-                      : block.type === 'h2'
-                      ? 'Heading 2'
-                      : block.type === 'checklist'
-                      ? 'Checklist item'
-                      : ''
-                  }
-                  placeholderTextColor={`${baseTextColor}55`}
-                  style={textStyle}
-                >
-                  {hasInlineFormatting ? renderFormattedChildren(block, textStyle) : null}
-                </TextInput>
+                    placeholderTextColor={`${baseTextColor}55`}
+                    style={textStyle}
+                  >
+                    {hasInlineFormatting ? renderFormattedChildren(block, textStyle) : null}
+                  </TextInput>
+                )}
 
                 {links.length > 0 && (
                   <View style={styles.inlineLinksRow}>
@@ -924,9 +995,13 @@ export function RichEditor({
           );
         })}
 
-        {/* Easy tap area below last block to continue writing or add block */}
+        {/* Easy tap area below last block: double-tap enters write mode from Read mode */}
         <Pressable
           onPress={() => {
+            if (readOnly) {
+              handleReadTap('__TAIL__');
+              return;
+            }
             const last = blocks[blocks.length - 1];
             if (last && blockPlainText(last) === '' && last.type === 'paragraph') {
               inputRefs.current[last.id]?.focus();

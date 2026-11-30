@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppState,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -67,7 +68,9 @@ import {
   createStoryDocument,
   DocumentHistory,
   getActiveBlocks,
+  isDoubleTapHit,
   setActiveBlocks,
+  shouldStartNoteReadOnly,
 } from '../utils/richText';
 import { createId } from '../utils/id';
 import { toDateISO } from '../utils/date';
@@ -159,11 +162,15 @@ export function NoteEditorScreen() {
   const [themeSheetOpen, setThemeSheetOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [isEditing, setIsEditing] = useState<boolean>(() => !shouldStartNoteReadOnly(params.noteId));
   const [newChapterName, setNewChapterName] = useState('');
   const [addingChapter, setAddingChapter] = useState(false);
 
   const historyRef = useRef(new DocumentHistory());
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const titleInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
+  const pendingTitleFocusRef = useRef(false);
+  const readTapRef = useRef(0);
   const isDirtyRef = useRef(false);
   const hasPersistedRef = useRef(Boolean(params.noteId));
   const gratitudeDraftRef = useRef('');
@@ -195,6 +202,7 @@ export function NoteEditorScreen() {
 
   // Load existing note + metadata
   useEffect(() => {
+    setIsEditing(!shouldStartNoteReadOnly(params.noteId));
     let active = true;
     (async () => {
       const [cats, flds, tgs] = await Promise.all([
@@ -275,6 +283,10 @@ export function NoteEditorScreen() {
       attachments.length > 0 ||
       links.length > 0;
 
+    if (!forceCreate && hasPersistedRef.current && !isDirtyRef.current) {
+      return;
+    }
+
     if (!forceCreate && !hasPersistedRef.current && !hasContent && !params.noteId) {
       return;
     }
@@ -322,6 +334,27 @@ export function NoteEditorScreen() {
       await flushSave(true);
     }
   }, [flushSave]);
+
+  const handleReadFieldDoubleTap = useCallback((target: 'title' | 'meta' | 'body' = 'body') => {
+    const now = Date.now();
+    if (isDoubleTapHit(readTapRef.current, now)) {
+      readTapRef.current = 0;
+      pendingTitleFocusRef.current = target === 'title';
+      setIsEditing(true);
+    } else {
+      readTapRef.current = now;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isEditing && pendingTitleFocusRef.current) {
+      pendingTitleFocusRef.current = false;
+      const t = setTimeout(() => {
+        titleInputRef.current?.focus();
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [isEditing]);
 
   // Keep latest snapshot ref updated and trigger debounced autosave
   useEffect(() => {
@@ -610,9 +643,11 @@ export function NoteEditorScreen() {
                 </Text>
               )}
               <View style={styles.savePill}>
-                {saveState === 'saved' && <Check size={12} color={tokens.success} />}
+                {saveState === 'saved' && isEditing && <Check size={12} color={tokens.success} />}
                 <Text style={{ color: `${noteTextColor}99`, fontSize: 11, fontWeight: '600' }}>
-                  {saveState === 'saving'
+                  {!isEditing
+                    ? `Read mode · Double-tap text to edit`
+                    : saveState === 'saving'
                     ? 'Saving…'
                     : saveState === 'saved'
                     ? `Saved · ${wordCount}w`
@@ -622,6 +657,22 @@ export function NoteEditorScreen() {
             </View>
 
             <View style={styles.topActions}>
+              {isEditing && (hasPersistedRef.current || title.trim().length > 0 || wordCount > 0) && (
+                <Pressable
+                  onPress={async () => {
+                    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+                    Keyboard.dismiss();
+                    await flushSave();
+                    setIsEditing(false);
+                  }}
+                  style={[styles.doneEditPill, { backgroundColor: tokens.accentSoft }]}
+                >
+                  <Check size={13} color={tokens.accent} />
+                  <Text style={{ color: tokens.accent, fontSize: 11.5, fontWeight: '700' }}>
+                    Done
+                  </Text>
+                </Pressable>
+              )}
               <Pressable
                 onPress={() => {
                   setIsPinned((v) => !v);
@@ -896,19 +947,28 @@ export function NoteEditorScreen() {
                       </Text>
                     </Pressable>
                   ))}
-                  <TextInput
-                    value={eventDate ?? ''}
-                    onChangeText={(v) => {
-                      setEventDate(v);
-                      scheduleAutosave();
+                  <Pressable
+                    onPress={() => {
+                      if (!isEditing) handleReadFieldDoubleTap('meta');
                     }}
-                    placeholder="YYYY-MM-DD"
-                    placeholderTextColor={tokens.textMuted}
-                    style={[
-                      styles.dateChipInput,
-                      { backgroundColor: tokens.surfaceInset, color: tokens.text },
-                    ]}
-                  />
+                  >
+                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
+                      <TextInput
+                        value={eventDate ?? ''}
+                        editable={isEditing}
+                        onChangeText={(v) => {
+                          setEventDate(v);
+                          scheduleAutosave();
+                        }}
+                        placeholder="YYYY-MM-DD"
+                        placeholderTextColor={tokens.textMuted}
+                        style={[
+                          styles.dateChipInput,
+                          { backgroundColor: tokens.surfaceInset, color: tokens.text },
+                        ]}
+                      />
+                    </View>
+                  </Pressable>
                 </View>
 
                 {!promptDismissed && (
@@ -970,59 +1030,70 @@ export function NoteEditorScreen() {
 
                 {/* Gratitude & Goals */}
                 <View style={styles.gratitudeBox}>
-                  <View style={styles.tagInputRow}>
-                    <TextInput
-                      value={gratitudeInput}
-                      onChangeText={(txt) => {
-                        setGratitudeInput(txt);
-                        gratitudeDraftRef.current = txt;
-                      }}
-                      onSubmitEditing={() => {
-                        if (!gratitudeInput.trim()) return;
-                        setGratitudeItems((prev) => [...prev, gratitudeInput.trim()]);
-                        gratitudeDraftRef.current = '';
-                        setGratitudeInput('');
-                        scheduleAutosave();
-                      }}
-                      placeholder="Add gratitude note…"
-                      placeholderTextColor={tokens.textMuted}
-                      style={[
-                        styles.smallField,
-                        { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
-                      ]}
-                    />
-                    <Pressable
-                      onPress={() => {
-                        const txt = gratitudeInput.trim();
-                        if (!txt) return;
-                        setGratitudeItems((prev) => [...prev, txt]);
-                        gratitudeDraftRef.current = '';
-                        setGratitudeInput('');
-                        scheduleAutosave();
-                      }}
-                      style={[styles.tagAddBtn, { backgroundColor: tokens.accent }]}
-                    >
-                      <Plus size={15} color={tokens.accentOnAccent} />
-                    </Pressable>
-                  </View>
+                  {isEditing && (
+                    <View style={styles.tagInputRow}>
+                      <TextInput
+                        value={gratitudeInput}
+                        onChangeText={(txt) => {
+                          setGratitudeInput(txt);
+                          gratitudeDraftRef.current = txt;
+                        }}
+                        onSubmitEditing={() => {
+                          if (!gratitudeInput.trim()) return;
+                          setGratitudeItems((prev) => [...prev, gratitudeInput.trim()]);
+                          gratitudeDraftRef.current = '';
+                          setGratitudeInput('');
+                          scheduleAutosave();
+                        }}
+                        placeholder="Add gratitude note…"
+                        placeholderTextColor={tokens.textMuted}
+                        style={[
+                          styles.smallField,
+                          { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                        ]}
+                      />
+                      <Pressable
+                        onPress={() => {
+                          const txt = gratitudeInput.trim();
+                          if (!txt) return;
+                          setGratitudeItems((prev) => [...prev, txt]);
+                          gratitudeDraftRef.current = '';
+                          setGratitudeInput('');
+                          scheduleAutosave();
+                        }}
+                        style={[styles.tagAddBtn, { backgroundColor: tokens.accent }]}
+                      >
+                        <Plus size={15} color={tokens.accentOnAccent} />
+                      </Pressable>
+                    </View>
+                  )}
                   {gratitudeItems.map((g, i) => (
                     <Text key={i} style={{ color: tokens.textSecondary, fontSize: 12.5, marginTop: 3 }}>
                       ✦ {g}
                     </Text>
                   ))}
-                  <TextInput
-                    value={goalText}
-                    onChangeText={(v) => {
-                      setGoalText(v);
-                      scheduleAutosave();
+                  <Pressable
+                    onPress={() => {
+                      if (!isEditing) handleReadFieldDoubleTap('meta');
                     }}
-                    placeholder="Personal goal or habit focus…"
-                    placeholderTextColor={tokens.textMuted}
-                    style={[
-                      styles.smallField,
-                      { backgroundColor: tokens.surfaceInset, color: tokens.text, marginTop: 6 },
-                    ]}
-                  />
+                  >
+                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
+                      <TextInput
+                        value={goalText}
+                        editable={isEditing}
+                        onChangeText={(v) => {
+                          setGoalText(v);
+                          scheduleAutosave();
+                        }}
+                        placeholder="Personal goal or habit focus…"
+                        placeholderTextColor={tokens.textMuted}
+                        style={[
+                          styles.smallField,
+                          { backgroundColor: tokens.surfaceInset, color: tokens.text, marginTop: 6 },
+                        ]}
+                      />
+                    </View>
+                  </Pressable>
                 </View>
               </MorphSurface>
             )}
@@ -1032,33 +1103,53 @@ export function NoteEditorScreen() {
               <MorphSurface variant="card" style={styles.experienceCard}>
                 <View style={styles.expRow}>
                   <Calendar size={14} color={tokens.accent} />
-                  <TextInput
-                    value={eventDate ?? ''}
-                    onChangeText={(v) => {
-                      setEventDate(v);
-                      scheduleAutosave();
+                  <Pressable
+                    style={{ flex: 1 }}
+                    onPress={() => {
+                      if (!isEditing) handleReadFieldDoubleTap('meta');
                     }}
-                    placeholder="YYYY-MM-DD"
-                    placeholderTextColor={tokens.textMuted}
-                    style={[
-                      styles.smallField,
-                      { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
-                    ]}
-                  />
+                  >
+                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
+                      <TextInput
+                        value={eventDate ?? ''}
+                        editable={isEditing}
+                        onChangeText={(v) => {
+                          setEventDate(v);
+                          scheduleAutosave();
+                        }}
+                        placeholder="YYYY-MM-DD"
+                        placeholderTextColor={tokens.textMuted}
+                        style={[
+                          styles.smallField,
+                          { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                        ]}
+                      />
+                    </View>
+                  </Pressable>
                   <MapPin size={14} color={tokens.accent} />
-                  <TextInput
-                    value={locationName}
-                    onChangeText={(v) => {
-                      setLocationName(v);
-                      scheduleAutosave();
+                  <Pressable
+                    style={{ flex: 1 }}
+                    onPress={() => {
+                      if (!isEditing) handleReadFieldDoubleTap('meta');
                     }}
-                    placeholder="Place or city"
-                    placeholderTextColor={tokens.textMuted}
-                    style={[
-                      styles.smallField,
-                      { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
-                    ]}
-                  />
+                  >
+                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
+                      <TextInput
+                        value={locationName}
+                        editable={isEditing}
+                        onChangeText={(v) => {
+                          setLocationName(v);
+                          scheduleAutosave();
+                        }}
+                        placeholder="Place or city"
+                        placeholderTextColor={tokens.textMuted}
+                        style={[
+                          styles.smallField,
+                          { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                        ]}
+                      />
+                    </View>
+                  </Pressable>
                 </View>
                 <ScrollView
                   horizontal
@@ -1174,33 +1265,58 @@ export function NoteEditorScreen() {
               </View>
             )}
 
-            {/* Title Input */}
-            <TextInput
-              value={title}
-              onChangeText={(txt) => {
-                setTitle(txt);
-                scheduleAutosave();
-              }}
-              placeholder={
-                kind === 'story'
-                  ? 'Story title…'
-                  : kind === 'journal'
-                  ? 'Journal headline…'
-                  : kind === 'memory'
-                  ? 'Memory title…'
-                  : 'Note title'
-              }
-              placeholderTextColor={`${noteTextColor}66`}
-              multiline
-              style={[
-                styles.titleInput,
-                {
-                  color: noteTextColor,
-                  fontFamily: noteFont,
-                  fontSize: 25 * tokens.fontScale,
-                },
-              ]}
-            />
+            {/* Title Input (Read-only for saved notes until double-tapped) */}
+            {isEditing ? (
+              <TextInput
+                ref={titleInputRef}
+                value={title}
+                onChangeText={(txt) => {
+                  setTitle(txt);
+                  scheduleAutosave();
+                }}
+                placeholder={
+                  kind === 'story'
+                    ? 'Story title…'
+                    : kind === 'journal'
+                    ? 'Journal headline…'
+                    : kind === 'memory'
+                    ? 'Memory title…'
+                    : 'Note title'
+                }
+                placeholderTextColor={`${noteTextColor}66`}
+                multiline
+                style={[
+                  styles.titleInput,
+                  {
+                    color: noteTextColor,
+                    fontFamily: noteFont,
+                    fontSize: 25 * tokens.fontScale,
+                  },
+                ]}
+              />
+            ) : (
+              <Pressable onPress={() => handleReadFieldDoubleTap('title')}>
+                <Text
+                  style={[
+                    styles.titleInput,
+                    {
+                      color: title ? noteTextColor : `${noteTextColor}66`,
+                      fontFamily: noteFont,
+                      fontSize: 25 * tokens.fontScale,
+                    },
+                  ]}
+                >
+                  {title ||
+                    (kind === 'story'
+                      ? 'Story title…'
+                      : kind === 'journal'
+                      ? 'Journal headline…'
+                      : kind === 'memory'
+                      ? 'Memory title…'
+                      : 'Untitled note')}
+                </Text>
+              </Pressable>
+            )}
 
             {/* Multimedia Attachments Strip */}
             <AttachmentStrip
@@ -1236,6 +1352,8 @@ export function NoteEditorScreen() {
               onUndo={handleUndo}
               onRedo={handleRedo}
               accentColor={tokens.accent}
+              readOnly={!isEditing}
+              onRequestEdit={() => setIsEditing(true)}
             />
           </ScrollView>
         </KeyboardAvoidingView>
@@ -1291,6 +1409,14 @@ const styles = StyleSheet.create({
   },
   iconBtn: {
     padding: 5,
+  },
+  doneEditPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 9,
   },
   editorPad: {
     paddingHorizontal: 18,
