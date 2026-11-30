@@ -55,6 +55,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   vaultBiometricPrompted: false,
   recentVaultIds: [],
   googleDriveConnectedEmail: null,
+  googleDriveSafUri: null,
+  googleDriveSafName: null,
   cloudSyncEnabled: false,
   cloudSyncMode: 'off',
   cloudSyncWifiOnly: true,

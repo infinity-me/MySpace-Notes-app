@@ -18,6 +18,7 @@ const {
   generateAutofillServiceXml,
   generateSyncWorkerKt,
   generateSyncModuleKt,
+  generateDriveSafModuleKt,
   generateNativePackageKt,
 } = require('./nativeModulesTemplates');
 
@@ -968,6 +969,29 @@ const withVellumWidgets = (config) => {
         },
       });
     }
+
+    // 1c. Register Google OAuth reversed client ID scheme on MainActivity when configured
+    const gClient = String(mod.extra?.googleAndroidClientId || '').trim();
+    if (gClient.endsWith('.apps.googleusercontent.com')) {
+      const reversedScheme = `com.googleusercontent.apps.${gClient.slice(0, -'.apps.googleusercontent.com'.length)}`;
+      const mainAct = app.activity.find((a) => a.$?.['android:name'] === '.MainActivity');
+      if (mainAct) {
+        mainAct['intent-filter'] = mainAct['intent-filter'] || [];
+        const hasScheme = mainAct['intent-filter'].some((f) =>
+          (f.data || []).some((d) => d.$?.['android:scheme'] === reversedScheme),
+        );
+        if (!hasScheme) {
+          mainAct['intent-filter'].push({
+            action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+            category: [
+              { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+              { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+            ],
+            data: [{ $: { 'android:scheme': reversedScheme, 'android:path': '/oauth2redirect' } }],
+          });
+        }
+      }
+    }
     return mod;
   });
 
@@ -1172,6 +1196,7 @@ subprojects { subproject ->
       fs.writeFileSync(path.join(afDir, 'MySpaceAutofillModule.kt'), generateAutofillModuleKt());
       fs.writeFileSync(path.join(syncDir, 'MySpaceSyncWorker.kt'), generateSyncWorkerKt());
       fs.writeFileSync(path.join(syncDir, 'MySpaceSyncModule.kt'), generateSyncModuleKt());
+      fs.writeFileSync(path.join(syncDir, 'MySpaceDriveSafModule.kt'), generateDriveSafModuleKt());
       fs.writeFileSync(path.join(baseKotlinDir, 'MySpaceNativePackage.kt'), generateNativePackageKt());
       fs.writeFileSync(path.join(xmlDir, 'autofill_service_config.xml'), generateAutofillServiceXml());
 

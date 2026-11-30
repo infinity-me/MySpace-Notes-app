@@ -326,6 +326,7 @@ export type SmartViewKey =
 export interface NotesQueryOptions {
   smartView?: SmartViewKey;
   folderId?: string | null;
+  rootOnly?: boolean;
   collectionId?: string | null;
   categoryId?: string | null;
   tagId?: string | null;
@@ -561,6 +562,8 @@ export interface AppSettings {
   vaultBiometricPrompted?: boolean;
   recentVaultIds?: string[];
   googleDriveConnectedEmail?: string | null;
+  googleDriveSafUri?: string | null;
+  googleDriveSafName?: string | null;
   cloudSyncEnabled: boolean;
   cloudSyncMode?: 'off' | 'manual' | 'daily' | 'weekly';
   cloudSyncWifiOnly?: boolean;

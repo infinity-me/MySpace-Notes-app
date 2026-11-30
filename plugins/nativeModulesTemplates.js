@@ -846,7 +846,7 @@ class MySpaceSyncWorker(
       prefs.edit()
         .putString("status", "needs_setup")
         .putLong("lastAttemptAt", System.currentTimeMillis())
-        .putString("errorMessage", "Connect Google Drive or a backup endpoint to finish cloud backup.")
+        .putString("errorMessage", "Use Google Drive Backup in Settings to finish cloud backup.")
         .apply()
       return Result.success()
     }
@@ -1007,6 +1007,182 @@ class MySpaceSyncModule(private val reactContext: ReactApplicationContext) :
 `;
 }
 
+function generateDriveSafModuleKt() {
+  return `package com.vellum.app.sync
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.BaseActivityEventListener
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileInputStream
+
+class MySpaceDriveSafModule(private val reactContext: ReactApplicationContext) :
+  ReactContextBaseJavaModule(reactContext) {
+
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var pendingCreatePromise: Promise? = null
+  private var pendingSourcePath: String? = null
+
+  private val activityListener = object : BaseActivityEventListener() {
+    override fun onActivityResult(
+      activity: Activity,
+      requestCode: Int,
+      resultCode: Int,
+      data: Intent?
+    ) {
+      if (requestCode != REQ_CREATE_BACKUP) return
+      val promise = pendingCreatePromise ?: return
+      val srcPath = pendingSourcePath
+      pendingCreatePromise = null
+      pendingSourcePath = null
+
+      if (resultCode != Activity.RESULT_OK || data?.data == null) {
+        promise.resolve(Arguments.createMap().apply { putBoolean("canceled", true) })
+        return
+      }
+
+      val destUri = data.data!!
+      if (srcPath.isNullOrEmpty()) {
+        promise.reject("DRIVE_SRC_ERR", "Missing backup file")
+        return
+      }
+
+      scope.launch {
+        try {
+          val takeFlags = (data.flags and
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+          if (takeFlags != 0) {
+            try {
+              reactContext.contentResolver.takePersistableUriPermission(destUri, takeFlags)
+            } catch (_: Throwable) {
+              // Some providers do not grant persistable permissions; direct write still succeeds
+            }
+          }
+
+          writeSourceToContentUri(destUri, srcPath)
+          val displayName = resolveDisplayName(destUri) ?: "myspace_backup.zip"
+          val res = Arguments.createMap().apply {
+            putBoolean("canceled", false)
+            putString("uri", destUri.toString())
+            putString("displayName", displayName)
+          }
+          promise.resolve(res)
+        } catch (e: Exception) {
+          promise.reject("DRIVE_WRITE_ERR", "Could not save backup to the chosen location", e)
+        }
+      }
+    }
+  }
+
+  init {
+    reactContext.addActivityEventListener(activityListener)
+  }
+
+  override fun getName(): String = "MySpaceDriveSaf"
+
+  override fun invalidate() {
+    reactContext.removeActivityEventListener(activityListener)
+    scope.cancel()
+    super.invalidate()
+  }
+
+  @ReactMethod
+  fun createBackupDocument(sourceFileUriOrPath: String, suggestedName: String, promise: Promise) {
+    val activity = reactContext.currentActivity
+    if (activity == null) {
+      promise.reject("NO_ACTIVITY", "App is not in foreground")
+      return
+    }
+    if (pendingCreatePromise != null) {
+      pendingCreatePromise?.resolve(Arguments.createMap().apply { putBoolean("canceled", true) })
+      pendingCreatePromise = null
+    }
+    pendingCreatePromise = promise
+    pendingSourcePath = sourceFileUriOrPath
+
+    try {
+      val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "application/zip"
+        putExtra(Intent.EXTRA_TITLE, suggestedName)
+        addFlags(
+          Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+      }
+      activity.startActivityForResult(intent, REQ_CREATE_BACKUP)
+    } catch (e: Exception) {
+      pendingCreatePromise = null
+      pendingSourcePath = null
+      promise.reject("PICKER_ERR", "Could not open Google Drive / device file saver", e)
+    }
+  }
+
+  @ReactMethod
+  fun writeBackupToUri(contentUriString: String, sourceFileUriOrPath: String, promise: Promise) {
+    scope.launch {
+      try {
+        val destUri = Uri.parse(contentUriString)
+        writeSourceToContentUri(destUri, sourceFileUriOrPath)
+        val displayName = resolveDisplayName(destUri) ?: "myspace_backup.zip"
+        promise.resolve(Arguments.createMap().apply {
+          putBoolean("ok", true)
+          putString("uri", contentUriString)
+          putString("displayName", displayName)
+        })
+      } catch (e: Exception) {
+        promise.reject("DRIVE_URI_EXPIRED", "Saved location is no longer writable", e)
+      }
+    }
+  }
+
+  private fun writeSourceToContentUri(destUri: Uri, sourceFileUriOrPath: String) {
+    val cleanPath = sourceFileUriOrPath.removePrefix("file://")
+    val srcFile = File(cleanPath)
+    if (!srcFile.exists()) {
+      throw IllegalStateException("Temporary backup file missing")
+    }
+    reactContext.contentResolver.openOutputStream(destUri, "wt")?.use { out ->
+      FileInputStream(srcFile).use { input ->
+        input.copyTo(out)
+      }
+      out.flush()
+    } ?: throw IllegalStateException("Unable to open destination stream")
+  }
+
+  private fun resolveDisplayName(uri: Uri): String? {
+    return try {
+      reactContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) cursor.getString(idx) else null
+        } else null
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  companion object {
+    private const val REQ_CREATE_BACKUP = 9412
+  }
+}
+`;
+}
+
 function generateNativePackageKt() {
   return `package com.vellum.app
 
@@ -1017,6 +1193,7 @@ import com.facebook.react.uimanager.ViewManager
 import com.vellum.app.autofill.MySpaceAutofillModule
 import com.vellum.app.security.MySpaceBiometricDeviceModule
 import com.vellum.app.security.MySpaceCryptoModule
+import com.vellum.app.sync.MySpaceDriveSafModule
 import com.vellum.app.sync.MySpaceSyncModule
 
 class MySpaceNativePackage : ReactPackage {
@@ -1025,7 +1202,8 @@ class MySpaceNativePackage : ReactPackage {
     MySpaceCryptoModule(reactContext),
     MySpaceBiometricDeviceModule(reactContext),
     MySpaceAutofillModule(reactContext),
-    MySpaceSyncModule(reactContext)
+    MySpaceSyncModule(reactContext),
+    MySpaceDriveSafModule(reactContext)
   )
 
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
@@ -1044,5 +1222,6 @@ module.exports = {
   generateAutofillServiceXml,
   generateSyncWorkerKt,
   generateSyncModuleKt,
+  generateDriveSafModuleKt,
   generateNativePackageKt,
 };

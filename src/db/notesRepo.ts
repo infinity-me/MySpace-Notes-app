@@ -286,6 +286,12 @@ export async function queryNoteListItems(
   if (options.folderId) {
     where.push('n.folder_id = ?');
     params.push(options.folderId);
+  } else if (
+    options.rootOnly &&
+    smartView !== 'trash' &&
+    smartView !== 'archived'
+  ) {
+    where.push('n.folder_id IS NULL');
   }
   if (options.categoryId) {
     where.push('n.category_id = ?');
@@ -1127,6 +1133,7 @@ export async function emptyTrash(): Promise<void> {
 
 export async function getNotesCountsSummary(): Promise<{
   total: number;
+  root: number;
   pinned: number;
   favourites: number;
   archived: number;
@@ -1137,6 +1144,7 @@ export async function getNotesCountsSummary(): Promise<{
   const db = await getDatabase();
   const row = await db.getFirstAsync<{
     total: number;
+    root: number;
     pinned: number;
     favourites: number;
     archived: number;
@@ -1146,6 +1154,7 @@ export async function getNotesCountsSummary(): Promise<{
   }>(`
     SELECT
       SUM(CASE WHEN is_deleted = 0 AND is_archived = 0 AND is_hidden = 0 THEN 1 ELSE 0 END) as total,
+      SUM(CASE WHEN is_deleted = 0 AND is_archived = 0 AND is_hidden = 0 AND folder_id IS NULL THEN 1 ELSE 0 END) as root,
       SUM(CASE WHEN is_deleted = 0 AND is_archived = 0 AND is_hidden = 0 AND is_pinned = 1 THEN 1 ELSE 0 END) as pinned,
       SUM(CASE WHEN is_deleted = 0 AND is_archived = 0 AND is_hidden = 0 AND is_favourite = 1 THEN 1 ELSE 0 END) as favourites,
       SUM(CASE WHEN is_deleted = 0 AND is_archived = 1 THEN 1 ELSE 0 END) as archived,
@@ -1156,6 +1165,7 @@ export async function getNotesCountsSummary(): Promise<{
   `);
   return {
     total: row?.total ?? 0,
+    root: row?.root ?? 0,
     pinned: row?.pinned ?? 0,
     favourites: row?.favourites ?? 0,
     archived: row?.archived ?? 0,
@@ -1163,4 +1173,19 @@ export async function getNotesCountsSummary(): Promise<{
     locked: row?.locked ?? 0,
     trash: row?.trash ?? 0,
   };
+}
+
+export async function getFolderNoteCounts(): Promise<Record<string, number>> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{ folder_id: string; cnt: number }>(
+    `SELECT folder_id, COUNT(*) as cnt
+     FROM notes
+     WHERE folder_id IS NOT NULL AND is_deleted = 0 AND is_archived = 0 AND is_hidden = 0
+     GROUP BY folder_id`,
+  );
+  const out: Record<string, number> = {};
+  for (const r of rows) {
+    out[r.folder_id] = r.cnt;
+  }
+  return out;
 }

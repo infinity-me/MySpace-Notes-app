@@ -677,7 +677,7 @@ export async function restoreBackupFromPicker(
   });
 }
 
-export async function runOptionalCloudSync(options?: {
+export async function runOptionalCloudSync(_options?: {
   onProgress?: (progress: number, label: string) => void;
 }): Promise<{
   ok: boolean;
@@ -693,35 +693,8 @@ export async function runOptionalCloudSync(options?: {
       message: 'Cloud sync is currently Off. Choose Manual, Daily, or Weekly in Backup & Sync to run a backup.',
     };
   }
-  if (!settings.cloudSyncEndpoint.trim()) {
-    return {
-      ok: false,
-      message: 'Enter your personal cloud backup address first or use Google Drive Backup above.',
-    };
-  }
-  options?.onProgress?.(0.25, 'Preparing local notes & Vault archive…');
-  const { bytes } = await buildBackupZipBytes({ onProgress: options?.onProgress });
-  options?.onProgress?.(0.75, 'Uploading encrypted backup…');
-  const res = await fetch(settings.cloudSyncEndpoint.trim(), {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/zip' },
-    body: new Uint8Array(bytes) as unknown as BodyInit,
-  });
-  if (!res.ok) {
-    throw new AppUserError('Could not upload to your cloud backup destination. Please check your connection and try again.', {
-      title: 'Sync Failed',
-      category: 'network',
-      retryable: true,
-    });
-  }
-  const now = Date.now();
-  await saveAppSettings({
-    ...settings,
-    lastSyncedAt: now,
-    cloudSyncLastStatus: 'succeeded',
-    cloudSyncLastError: null,
-    cloudSyncFailedItems: [],
-  });
-  options?.onProgress?.(1, 'Backup synced cleanly');
-  return { ok: true, message: 'Your data synced safely to your backup location.', syncedAt: now, failedItems: [] };
+  return {
+    ok: false,
+    message: 'Use Google Drive Backup in Settings to back up your data.',
+  };
 }

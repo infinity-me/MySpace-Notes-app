@@ -122,19 +122,29 @@ async function getValidAccessToken(): Promise<GoogleDriveSession> {
   return next;
 }
 
+export function buildGoogleRedirectUri(clientId: string): string {
+  const clean = clientId.trim();
+  const suffix = '.apps.googleusercontent.com';
+  if (clean.endsWith(suffix)) {
+    const prefix = clean.slice(0, -suffix.length);
+    return `com.googleusercontent.apps.${prefix}:/oauth2redirect`;
+  }
+  return AuthSession.makeRedirectUri({
+    scheme: 'myspace',
+    path: 'oauth2redirect',
+  });
+}
+
 export async function connectGoogleDriveAccount(): Promise<GoogleDriveSession> {
   const clientId = await getConfiguredGoogleClientId();
   if (!clientId) {
     throw new AppUserError(
-      'Google Drive sign-in is not set up in this build yet. You can export or restore private encrypted ZIP backups anytime.',
-      { title: 'Google Drive Unavailable', category: 'network' },
+      'Google Account App Folder sign-in needs an Android Google sign-in key. You can save and restore backups directly to your Google Drive right now using Save to Google Drive.',
+      { title: 'Use Direct Google Drive Save', category: 'network' },
     );
   }
 
-  const redirectUri = AuthSession.makeRedirectUri({
-    scheme: 'myspace',
-    path: 'oauth2redirect',
-  });
+  const redirectUri = buildGoogleRedirectUri(clientId);
 
   const request = new AuthSession.AuthRequest({
     clientId,

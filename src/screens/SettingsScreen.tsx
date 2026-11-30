@@ -64,7 +64,6 @@ import {
   exportAndShareBackup,
   pickAndPreviewBackup,
   restorePickedBackup,
-  runOptionalCloudSync,
 } from '../services/backupSync';
 import {
   connectGoogleDriveAccount,
@@ -77,6 +76,10 @@ import {
   saveGoogleClientIdOverride,
   uploadBackupToGoogleDrive,
 } from '../services/googleDriveBackup';
+import {
+  isNativeDrivePickerAvailable,
+  saveBackupViaGoogleDrivePicker,
+} from '../services/driveSafBridge';
 import {
   ensureNotificationPermission,
   getNotificationPermissionInfo,
@@ -141,7 +144,6 @@ export function SettingsScreen() {
   const nav = useNavigation<Nav>();
 
   const [nameInput, setNameInput] = useState(settings.userName);
-  const [syncEndpoint, setSyncEndpoint] = useState(settings.cloudSyncEndpoint);
   const [conflictStrategy, setConflictStrategy] = useState<ConflictStrategy>('skip');
   const [busyMsg, setBusyMsg] = useState('');
   const [progressLabel, setProgressLabel] = useState('');
@@ -149,7 +151,9 @@ export function SettingsScreen() {
   const [homeOrderOpen, setHomeOrderOpen] = useState(false);
 
   // Backup passphrase & ZIP restore preview
-  const [passphraseModalMode, setPassphraseModalMode] = useState<'zip_share' | 'gdrive_upload' | null>(null);
+  const [passphraseModalMode, setPassphraseModalMode] = useState<
+    'zip_share' | 'gdrive_upload' | 'gdrive_saf_new' | 'gdrive_saf_update' | null
+  >(null);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [restorePreview, setRestorePreview] = useState<BackupPreviewInfo | null>(null);
   const [restorePassphrase, setRestorePassphrase] = useState('');
@@ -212,24 +216,22 @@ export function SettingsScreen() {
     mode?: CloudSyncMode;
     wifiOnly?: boolean;
     chargingOnly?: boolean;
-    endpoint?: string;
   }) => {
     const nextMode = patch.mode ?? activeSyncMode;
     const nextWifi = patch.wifiOnly ?? syncWifiOnly;
     const nextCharging = patch.chargingOnly ?? syncChargingOnly;
-    const nextEndpoint = patch.endpoint ?? syncEndpoint;
     await updateSettings({
       cloudSyncMode: nextMode,
       cloudSyncEnabled: nextMode !== 'off',
       cloudSyncWifiOnly: nextWifi,
       cloudSyncChargingOnly: nextCharging,
-      cloudSyncEndpoint: nextEndpoint,
+      cloudSyncEndpoint: '',
     });
     await updateCloudSyncSchedule({
       mode: nextMode,
       wifiOnly: nextWifi,
       chargingOnly: nextCharging,
-      endpointUrl: nextEndpoint,
+      endpointUrl: '',
     });
   };
 
@@ -240,29 +242,60 @@ export function SettingsScreen() {
     setProgressPct(0.2);
     try {
       await recordCloudSyncState({ status: 'syncing' });
-      const res = await runOptionalCloudSync({
-        onProgress: (pct, lbl) => {
-          setProgressPct(pct);
-          setProgressLabel(lbl);
-        },
-      });
-      if (res.ok) {
+      const progressCb = (pct: number, lbl: string) => {
+        setProgressPct(pct);
+        setProgressLabel(lbl);
+      };
+
+      if (driveEmail) {
+        const uploaded = await uploadBackupToGoogleDrive({ onProgress: progressCb });
+        const now = Date.now();
+        await updateSettings({
+          lastSyncedAt: now,
+          cloudSyncLastStatus: 'succeeded',
+          cloudSyncLastError: null,
+          cloudSyncFailedItems: [],
+        });
         setSyncStatusLabel('succeeded');
         setSyncFailedItems([]);
-        setBusyMsg(res.message);
-        await recordCloudSyncState({
-          status: 'succeeded',
-          lastSuccessAt: res.syncedAt ?? Date.now(),
-        });
-      } else {
-        setSyncStatusLabel('failed');
-        setSyncErrorText(res.message);
-        setBusyMsg(res.message);
-        await recordCloudSyncState({
-          status: 'failed',
-          errorMessage: res.message,
-        });
+        setBusyMsg(`Synced ${uploaded.name} (${formatBytes(uploaded.sizeBytes)}) to Google Drive.`);
+        await recordCloudSyncState({ status: 'succeeded', lastSuccessAt: now });
+        return;
       }
+
+      if (isNativeDrivePickerAvailable()) {
+        const resSaf = await saveBackupViaGoogleDrivePicker({
+          existingUri: settings.googleDriveSafUri,
+          onProgress: progressCb,
+        });
+        if (!resSaf.canceled && resSaf.uri) {
+          const now = Date.now();
+          await updateSettings({
+            googleDriveSafUri: resSaf.uri,
+            googleDriveSafName: resSaf.displayName ?? 'myspace_backup.zip',
+            lastSyncedAt: now,
+            cloudSyncLastStatus: 'succeeded',
+            cloudSyncLastError: null,
+            cloudSyncFailedItems: [],
+          });
+          setSyncStatusLabel('succeeded');
+          setSyncFailedItems([]);
+          setBusyMsg(`Saved ${resSaf.displayName ?? 'backup'} to Google Drive.`);
+          await recordCloudSyncState({ status: 'succeeded', lastSuccessAt: now });
+        } else {
+          setSyncStatusLabel('idle');
+        }
+        return;
+      }
+
+      const setupMsg = 'Use Google Drive Backup above to save your backup.';
+      setSyncStatusLabel('failed');
+      setSyncErrorText(setupMsg);
+      setBusyMsg(setupMsg);
+      await recordCloudSyncState({
+        status: 'failed',
+        errorMessage: setupMsg,
+      });
     } catch (e) {
       const mapped = mapAppError(e, 'backup');
       setSyncStatusLabel('failed');
@@ -1076,10 +1109,14 @@ export function SettingsScreen() {
                     Google Drive Backup
                   </Text>
                   <Text style={{ color: tokens.textMuted, fontSize: 11.5 }}>
-                    {driveEmail ? `Signed in as ${driveEmail}` : 'Not connected · Stores private encrypted backup in your Drive'}
+                    {driveEmail
+                      ? `Google Account connected: ${driveEmail}`
+                      : settings.googleDriveSafName
+                        ? `Linked Drive file: ${settings.googleDriveSafName}`
+                        : 'Save or restore encrypted backups directly using Google Drive'}
                   </Text>
                 </View>
-                {driveEmail ? (
+                {driveEmail && (
                   <Pressable
                     onPress={async () => {
                       await disconnectGoogleDrive();
@@ -1093,62 +1130,84 @@ export function SettingsScreen() {
                       Disconnect
                     </Text>
                   </Pressable>
-                ) : (
-                  <Pressable
-                    onPress={async () => {
-                      try {
-                        const sess = await connectGoogleDriveAccount();
-                        setDriveEmail(sess.email);
-                        await updateSettings({ googleDriveConnectedEmail: sess.email });
-                        setBusyMsg(`Connected Google Drive (${sess.email}).`);
-                      } catch (e) {
-                        const mapped = mapAppError(e, 'backup');
-                        Alert.alert(mapped.title, mapped.message);
-                      }
-                    }}
-                    style={[styles.pill, { backgroundColor: tokens.accent }]}
-                  >
-                    <Text style={{ color: tokens.accentOnAccent, fontSize: 11.5, fontWeight: '700' }}>
-                      Connect
-                    </Text>
-                  </Pressable>
                 )}
               </View>
 
-              {driveEmail && (
-                <View style={[styles.rowGap, { marginTop: 8 }]}>
-                  <MorphButton
-                    label="Back Up to Drive"
-                    variant="primary"
-                    compact
-                    icon={<Upload size={14} color={tokens.accentOnAccent} />}
-                    onPress={() => {
-                      setBackupPassphrase('');
+              {/* Direct Google Drive Save & Restore (works immediately via Android Drive Picker) */}
+              <View style={[styles.rowGap, { marginTop: 8 }]}>
+                <MorphButton
+                  label={
+                    driveEmail
+                      ? 'Back Up to Drive'
+                      : settings.googleDriveSafUri
+                        ? 'Update Drive Backup'
+                        : 'Save to Google Drive'
+                  }
+                  variant="primary"
+                  compact
+                  icon={<Upload size={14} color={tokens.accentOnAccent} />}
+                  onPress={() => {
+                    setBackupPassphrase('');
+                    if (driveEmail) {
                       setPassphraseModalMode('gdrive_upload');
-                    }}
-                    style={{ flex: 1 }}
-                  />
-                  <MorphButton
-                    label="Restore from Drive"
-                    variant="soft"
-                    compact
-                    icon={<Download size={14} color={tokens.accent} />}
-                    onPress={async () => {
-                      try {
+                    } else if (settings.googleDriveSafUri) {
+                      setPassphraseModalMode('gdrive_saf_update');
+                    } else {
+                      setPassphraseModalMode('gdrive_saf_new');
+                    }
+                  }}
+                  style={{ flex: 1 }}
+                />
+                <MorphButton
+                  label="Restore from Drive"
+                  variant="soft"
+                  compact
+                  icon={<Download size={14} color={tokens.accent} />}
+                  onPress={async () => {
+                    try {
+                      if (driveEmail) {
                         setProgressLabel('Listing Google Drive backups…');
                         setProgressPct(0.4);
                         const files = await listGoogleDriveBackups();
                         setDriveFiles(files);
                         setDriveFilesModal(true);
-                      } catch (e) {
-                        showError(e, 'backup');
-                      } finally {
-                        setProgressPct(null);
-                        setProgressLabel('');
+                      } else {
+                        const prev = await pickAndPreviewBackup();
+                        if (!('canceled' in prev)) {
+                          setRestorePassphrase('');
+                          setRestorePreview(prev);
+                        }
                       }
+                    } catch (e) {
+                      showError(e, 'backup');
+                    } finally {
+                      setProgressPct(null);
+                      setProgressLabel('');
+                    }
+                  }}
+                  style={{ flex: 1 }}
+                />
+              </View>
+
+              {!driveEmail && settings.googleDriveSafUri && (
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 6 }}>
+                  <Pressable
+                    onPress={() => {
+                      setBackupPassphrase('');
+                      setPassphraseModalMode('gdrive_saf_new');
                     }}
-                    style={{ flex: 1 }}
-                  />
+                  >
+                    <Text style={{ color: tokens.accent, fontSize: 12, fontWeight: '600' }}>
+                      Choose another Drive folder
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => updateSettings({ googleDriveSafUri: null, googleDriveSafName: null })}
+                  >
+                    <Text style={{ color: tokens.danger, fontSize: 12, fontWeight: '600' }}>
+                      Unlink
+                    </Text>
+                  </Pressable>
                 </View>
               )}
 
@@ -1157,14 +1216,32 @@ export function SettingsScreen() {
                 style={{ marginTop: 8, paddingVertical: 4 }}
               >
                 <Text style={{ color: tokens.accent, fontSize: 11.5, fontWeight: '600' }}>
-                  {driveSetupOpen ? 'Hide Advanced Setup' : 'Custom Google Account Setup'}
+                  {driveSetupOpen ? 'Hide Google Account Sync Options' : 'Connect Google Account (Auto-Sync Setup)'}
                 </Text>
               </Pressable>
 
               {driveSetupOpen && (
-                <View style={{ gap: 6, marginTop: 6 }}>
+                <View style={{ gap: 8, marginTop: 6 }}>
+                  {!driveEmail && (
+                    <MorphButton
+                      label="Sign In with Google Account"
+                      variant="soft"
+                      compact
+                      onPress={async () => {
+                        try {
+                          const sess = await connectGoogleDriveAccount();
+                          setDriveEmail(sess.email);
+                          await updateSettings({ googleDriveConnectedEmail: sess.email });
+                          setBusyMsg(`Connected Google Drive (${sess.email}).`);
+                        } catch (e) {
+                          const mapped = mapAppError(e, 'backup');
+                          Alert.alert(mapped.title, mapped.message);
+                        }
+                      }}
+                    />
+                  )}
                   <Text style={{ color: tokens.textMuted, fontSize: 11.5, lineHeight: 16 }}>
-                    Optional: enter a custom Google sign-in key if using a self-configured build:
+                    To enable Google Account Auto-Sync on your own build, paste your Google Cloud Android key (app ID: com.vellum.app):
                   </Text>
                   <TextInput
                     value={driveClientIdInput}
@@ -1233,7 +1310,7 @@ export function SettingsScreen() {
                     Backup & Sync Schedule
                   </Text>
                   <Text style={{ color: tokens.textMuted, fontSize: 11.5 }}>
-                    Local offline saves always come first — cloud sync is completely optional.
+                    Local offline saves always come first — Google Drive sync is completely optional.
                   </Text>
                 </View>
               </View>
@@ -1314,16 +1391,6 @@ export function SettingsScreen() {
                       trackColor={{ true: tokens.accent }}
                     />
                   </View>
-
-                  <TextInput
-                    value={syncEndpoint}
-                    onChangeText={setSyncEndpoint}
-                    onEndEditing={() => applySyncPrefs({ endpoint: syncEndpoint })}
-                    placeholder="Personal cloud backup address (https://…)"
-                    placeholderTextColor={tokens.textMuted}
-                    autoCapitalize="none"
-                    style={[styles.input, { backgroundColor: tokens.surfaceInset, color: tokens.text }]}
-                  />
 
                   <View style={{ backgroundColor: tokens.surfaceInset, padding: 10, borderRadius: 10, gap: 4 }}>
                     <Text style={{ color: tokens.text, fontSize: 12, fontWeight: '700' }}>
@@ -1464,9 +1531,9 @@ export function SettingsScreen() {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <Lock size={18} color={tokens.accent} />
                   <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 16 }}>
-                    {passphraseModalMode === 'gdrive_upload'
-                      ? 'Back Up to Google Drive'
-                      : 'Create ZIP Backup'}
+                    {passphraseModalMode === 'zip_share'
+                      ? 'Create ZIP Backup'
+                      : 'Back Up to Google Drive'}
                   </Text>
                 </View>
                 <Pressable onPress={() => setPassphraseModalMode(null)}>
@@ -1492,7 +1559,13 @@ export function SettingsScreen() {
                   onPress={() => setPassphraseModalMode(null)}
                 />
                 <MorphButton
-                  label={passphraseModalMode === 'gdrive_upload' ? 'Upload ZIP' : 'Export & Share'}
+                  label={
+                    passphraseModalMode === 'zip_share'
+                      ? 'Export & Share'
+                      : passphraseModalMode === 'gdrive_upload'
+                        ? 'Upload ZIP'
+                        : 'Save to Google Drive'
+                  }
                   variant="primary"
                   compact
                   onPress={async () => {
@@ -1509,6 +1582,27 @@ export function SettingsScreen() {
                           },
                         });
                         setBusyMsg(`Uploaded ${res.name} (${formatBytes(res.sizeBytes)}) to Google Drive.`);
+                      } else if (mode === 'gdrive_saf_new' || mode === 'gdrive_saf_update') {
+                        const res = await saveBackupViaGoogleDrivePicker({
+                          passphrase: pass,
+                          existingUri: mode === 'gdrive_saf_update' ? settings.googleDriveSafUri : null,
+                          forceChooseLocation: mode === 'gdrive_saf_new',
+                          onProgress: (pct, lbl) => {
+                            setProgressPct(pct);
+                            setProgressLabel(lbl);
+                          },
+                        });
+                        if (!res.canceled && res.uri) {
+                          const now = Date.now();
+                          await updateSettings({
+                            googleDriveSafUri: res.uri,
+                            googleDriveSafName: res.displayName ?? 'myspace_backup.zip',
+                            lastSyncedAt: now,
+                          });
+                          setBusyMsg(
+                            `Saved ${res.displayName ?? 'backup'} (${formatBytes(res.sizeBytes ?? 0)}) to Google Drive.`,
+                          );
+                        }
                       } else {
                         const res = await exportAndShareBackup({
                           passphrase: pass,

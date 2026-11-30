@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -63,6 +65,7 @@ import {
   bulkUpdateNotes,
   duplicateNote,
   emptyTrash,
+  getFolderNoteCounts,
   getNoteById,
   getNotesCountsSummary,
   lockOrUnlockNote,
@@ -192,12 +195,14 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
 
   const [notes, setNotes] = useState<NoteListItem[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
+  const [folderNoteCounts, setFolderNoteCounts] = useState<Record<string, number>>({});
   const [categories, setCategories] = useState<Category[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [collections, setCollections] = useState<Collection[]>([]);
   const [smartCollections, setSmartCollections] = useState<SmartCollection[]>([]);
   const [counts, setCounts] = useState({
     total: 0,
+    root: 0,
     pinned: 0,
     favourites: 0,
     archived: 0,
@@ -223,16 +228,26 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
   const [renameFolderDraft, setRenameFolderDraft] = useState('');
   const [newCollectionName, setNewCollectionName] = useState('');
 
+  const isRootNotesView =
+    smartView === 'all' &&
+    !folderId &&
+    !categoryId &&
+    !tagId &&
+    !collectionId &&
+    !colorFilter &&
+    !activeSmartCol;
+
   const loadData = useCallback(async () => {
     if (!dbReady) return;
     if (smartView === 'hidden' && !isPrivateUnlocked) {
       setNotes([]);
       return;
     }
-    const [items, flds, cats, tgs, cols, scols, sum] = await Promise.all([
+    const [items, flds, fCounts, cats, tgs, cols, scols, sum] = await Promise.all([
       queryNoteListItems({
         smartView,
         folderId,
+        rootOnly: isRootNotesView,
         categoryId,
         tagId,
         collectionId,
@@ -242,6 +257,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
         smartFilter: activeSmartCol?.filter,
       }),
       listFolders(),
+      getFolderNoteCounts(),
       listCategories(),
       listTags(),
       listCollections(),
@@ -250,6 +266,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
     ]);
     setNotes(items);
     setFolders(flds);
+    setFolderNoteCounts(fCounts);
     setCategories(cats);
     setTags(tgs);
     setCollections(cols);
@@ -259,6 +276,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
     dbReady,
     smartView,
     folderId,
+    isRootNotesView,
     categoryId,
     tagId,
     collectionId,
@@ -405,6 +423,14 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
     } else if (records.length > 1) {
       await shareMultipleNotesAsText(records);
     }
+  };
+
+  const openCreateFolderModal = (parentId: string | null = folderId) => {
+    setNewFolderName('');
+    setNewFolderPrivate(false);
+    setNewFolderColor(FOLDER_COLOR_CHOICES[0]);
+    setNewFolderParentId(parentId);
+    setCreateFolderModalVisible(true);
   };
 
   const handleCreateFolder = async () => {
@@ -565,7 +591,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                 <Search size={18} color={tokens.text} />
               </Pressable>
               <Pressable
-                onPress={() => setCreateFolderModalVisible(true)}
+                onPress={() => openCreateFolderModal(folderId)}
                 style={[styles.roundBtn, { backgroundColor: tokens.surface }]}
               >
                 <FolderPlus size={18} color={tokens.text} />
@@ -598,7 +624,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                 const active = smartView === sv.key && !hasSecondaryFilter;
                 const badgeCount =
                   sv.key === 'all'
-                    ? counts.total
+                    ? counts.root
                     : sv.key === 'pinned'
                     ? counts.pinned
                     : sv.key === 'favourites'
@@ -710,10 +736,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                   </Pressable>
                 )}
                 <Pressable
-                  onPress={() => {
-                    setNewFolderParentId(folderId);
-                    setCreateFolderModalVisible(true);
-                  }}
+                  onPress={() => openCreateFolderModal(folderId)}
                   style={[styles.miniPill, { backgroundColor: tokens.surface }]}
                 >
                   <FolderPlus size={13} color={tokens.accent} />
@@ -728,7 +751,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
               visibleFolders.length === 0 ? (
                 <View style={{ paddingHorizontal: 16 }}>
                   <Pressable
-                    onPress={() => setCreateFolderModalVisible(true)}
+                    onPress={() => openCreateFolderModal(folderId)}
                     style={[styles.emptyFolderBar, { backgroundColor: tokens.surface, borderColor: tokens.border }]}
                   >
                     <FolderPlus size={15} color={tokens.accent} />
@@ -746,6 +769,16 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                   {visibleFolders.map((f) => {
                     const active = folderId === f.id;
                     const subCount = folders.filter((c) => c.parentId === f.id && !c.isArchived && !c.isHidden).length;
+                    const noteCount = folderNoteCounts[f.id] ?? 0;
+                    const countParts: string[] = [];
+                    if (noteCount > 0) countParts.push(`${noteCount} note${noteCount === 1 ? '' : 's'}`);
+                    if (subCount > 0) countParts.push(`${subCount} subfolder${subCount === 1 ? '' : 's'}`);
+                    const metaLabel =
+                      countParts.length > 0
+                        ? countParts.join(' · ')
+                        : f.isPrivate
+                        ? 'Private · Empty'
+                        : 'Empty';
                     return (
                       <Pressable
                         key={f.id}
@@ -787,8 +820,8 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                         >
                           {f.name}
                         </Text>
-                        <Text style={{ color: tokens.textMuted, fontSize: 11 }}>
-                          {subCount > 0 ? `${subCount} subfolder${subCount > 1 ? 's' : ''}` : f.isPrivate ? 'Private' : 'Folder'}
+                        <Text style={{ color: tokens.textMuted, fontSize: 11 }} numberOfLines={1}>
+                          {metaLabel}
                         </Text>
                       </Pressable>
                     );
@@ -838,10 +871,18 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
             ListEmptyComponent={
               <EmptyState
                 icon={<FileText size={24} color={tokens.accent} />}
-                title="Nothing here yet"
-                subtitle="Tap + to capture a note, memory, story or checklist."
+                title={
+                  isRootNotesView && visibleFolders.length > 0
+                    ? 'No unfiled root notes'
+                    : 'Nothing here yet'
+                }
+                subtitle={
+                  isRootNotesView && visibleFolders.length > 0
+                    ? 'Notes placed in folders appear when you open that folder. Tap + to create a root note.'
+                    : 'Tap + to capture a note, memory, story or checklist.'
+                }
                 actionLabel="New Note"
-                onAction={() => nav.navigate('NoteEditor', {})}
+                onAction={() => nav.navigate('NoteEditor', { folderId, categoryId })}
               />
             }
             renderItem={({ item }) => {
@@ -883,10 +924,18 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
             ListEmptyComponent={
               <EmptyState
                 icon={<FileText size={24} color={tokens.accent} />}
-                title={smartView === 'trash' ? 'Trash is clean' : 'No notes match this view'}
+                title={
+                  smartView === 'trash'
+                    ? 'Trash is clean'
+                    : isRootNotesView && visibleFolders.length > 0
+                    ? 'No unfiled root notes'
+                    : 'No notes match this view'
+                }
                 subtitle={
                   smartView === 'trash'
                     ? 'Deleted notes stay here safely until you restore or empty them.'
+                    : isRootNotesView && visibleFolders.length > 0
+                    ? 'Notes placed in folders appear when you open that folder. Tap + to create a root note.'
                     : 'Create a note or adjust your active filters.'
                 }
                 actionLabel={smartView === 'trash' ? undefined : 'Create Note'}
@@ -1343,14 +1392,18 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
           visible={orgModalVisible}
           transparent
           animationType="slide"
+          statusBarTranslucent
           onRequestClose={() => setOrgModalVisible(false)}
         >
-          <Pressable
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
             style={styles.modalBackdrop}
-            onPress={() => setOrgModalVisible(false)}
           >
-            <Pressable onPress={(e) => e.stopPropagation()}>
-              <MorphSurface variant="elevated" radius={tokens.radiusLg} style={styles.modalSheet}>
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={() => setOrgModalVisible(false)}
+            />
+            <MorphSurface variant="elevated" radius={tokens.radiusLg} style={styles.modalSheet}>
                 <View style={styles.modalHeader}>
                   <Text style={[styles.modalTitle, { color: tokens.text }]}>
                     Filter & Organise
@@ -1705,8 +1758,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                   )}
                 </ScrollView>
               </MorphSurface>
-            </Pressable>
-          </Pressable>
+          </KeyboardAvoidingView>
         </Modal>
 
         {/* Create Folder Modal */}
@@ -1714,30 +1766,45 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
           visible={createFolderModalVisible}
           transparent
           animationType="slide"
+          statusBarTranslucent
           onRequestClose={() => setCreateFolderModalVisible(false)}
         >
-          <Pressable
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
             style={styles.modalBackdrop}
-            onPress={() => setCreateFolderModalVisible(false)}
           >
-            <Pressable onPress={(e) => e.stopPropagation()}>
-              <MorphSurface variant="elevated" radius={tokens.radiusLg} style={styles.modalSheet}>
-                <View style={styles.modalHeader}>
-                  <Text style={[styles.modalTitle, { color: tokens.text }]}>
-                    {newFolderParentId ? 'New Subfolder' : 'New Folder'}
-                  </Text>
-                  <Pressable onPress={() => setCreateFolderModalVisible(false)}>
-                    <X size={20} color={tokens.textMuted} />
-                  </Pressable>
-                </View>
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={() => setCreateFolderModalVisible(false)}
+            />
+            <MorphSurface variant="elevated" radius={tokens.radiusLg} style={styles.modalSheet}>
+              <View style={styles.modalHeader}>
+                <Text style={[styles.modalTitle, { color: tokens.text }]}>
+                  {newFolderParentId ? 'New Subfolder' : 'New Folder'}
+                </Text>
+                <Pressable onPress={() => setCreateFolderModalVisible(false)}>
+                  <X size={20} color={tokens.textMuted} />
+                </Pressable>
+              </View>
 
-                <TextInput
-                  value={newFolderName}
-                  onChangeText={setNewFolderName}
-                  placeholder="Folder name…"
-                  placeholderTextColor={tokens.textMuted}
-                  style={[styles.createInput, { backgroundColor: tokens.surfaceInset, color: tokens.text, marginBottom: 12 }]}
-                />
+              <TextInput
+                value={newFolderName}
+                onChangeText={setNewFolderName}
+                placeholder="Folder name…"
+                placeholderTextColor={tokens.textMuted}
+                selectionColor={tokens.accent}
+                cursorColor={tokens.accent}
+                returnKeyType="done"
+                onSubmitEditing={handleCreateFolder}
+                style={[
+                  styles.folderNameInput,
+                  {
+                    backgroundColor: tokens.surfaceInset,
+                    borderColor: tokens.border,
+                    color: tokens.text,
+                  },
+                ]}
+              />
 
                 <Text style={[styles.groupLabel, { color: tokens.textSecondary }]}>COLOUR</Text>
                 <View style={[styles.wrapRow, { marginBottom: 12 }]}>
@@ -1817,9 +1884,8 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                     </Text>
                   </Pressable>
                 </View>
-              </MorphSurface>
-            </Pressable>
-          </Pressable>
+            </MorphSurface>
+          </KeyboardAvoidingView>
         </Modal>
 
         {/* Manage Folder Modal (Rename, Reorder, Subfolder, Colour, Favourite, Archive, Hide, Delete) */}
@@ -1827,15 +1893,19 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
           visible={Boolean(managingFolder)}
           transparent
           animationType="slide"
+          statusBarTranslucent
           onRequestClose={() => setManagingFolder(null)}
         >
           {managingFolder && (
-            <Pressable
+            <KeyboardAvoidingView
+              behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
               style={styles.modalBackdrop}
-              onPress={() => setManagingFolder(null)}
             >
-              <Pressable onPress={(e) => e.stopPropagation()}>
-                <MorphSurface variant="elevated" radius={tokens.radiusLg} style={styles.modalSheet}>
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={() => setManagingFolder(null)}
+              />
+              <MorphSurface variant="elevated" radius={tokens.radiusLg} style={styles.modalSheet}>
                   <View style={styles.modalHeader}>
                     <Text style={[styles.modalTitle, { color: tokens.text }]} numberOfLines={1}>
                       Manage Folder
@@ -2046,8 +2116,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                     </Pressable>
                   </ScrollView>
                 </MorphSurface>
-              </Pressable>
-            </Pressable>
+            </KeyboardAvoidingView>
           )}
         </Modal>
       </SafeAreaView>
@@ -2157,6 +2226,7 @@ const styles = StyleSheet.create({
     padding: 12,
   },
   modalSheet: {
+    width: '100%',
     marginBottom: 8,
   },
   modalHeader: {
@@ -2207,10 +2277,25 @@ const styles = StyleSheet.create({
   },
   createInput: {
     flex: 1,
+    minHeight: 44,
     paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingVertical: 10,
     borderRadius: 10,
-    fontSize: 13.5,
+    fontSize: 14,
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+  },
+  folderNameInput: {
+    width: '100%',
+    height: 48,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    fontSize: 15,
+    marginBottom: 12,
+    textAlignVertical: 'center',
+    includeFontPadding: false,
   },
   privToggle: {
     width: 38,

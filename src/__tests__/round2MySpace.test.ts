@@ -81,11 +81,46 @@ jest.mock('../db/database', () => {
       if (s.includes('from birthdays where id = ?')) {
         return birthdays.find((b) => b.id === params[0]) ?? null;
       }
+      if (s.includes('as root') && s.includes('from notes')) {
+        const active = notes.filter((n) => !n.is_deleted && !n.is_archived && !n.is_hidden);
+        return {
+          total: active.length,
+          root: active.filter((n) => n.folder_id == null).length,
+          pinned: active.filter((n) => n.is_pinned).length,
+          favourites: active.filter((n) => n.is_favourite).length,
+          archived: notes.filter((n) => !n.is_deleted && n.is_archived).length,
+          hidden: notes.filter((n) => !n.is_deleted && n.is_hidden).length,
+          locked: notes.filter((n) => !n.is_deleted && n.is_locked).length,
+          trash: notes.filter((n) => n.is_deleted).length,
+        };
+      }
       return null;
     },
     getAllAsync: async (sql: string, ...params: any[]) => {
       const s = sql.trim().toLowerCase();
-      if (s.includes('from folders')) {
+      if (s.includes('group by folder_id') && s.includes('from notes')) {
+        const map = new Map<string, number>();
+        for (const n of notes) {
+          if (n.folder_id != null && !n.is_deleted && !n.is_archived && !n.is_hidden) {
+            map.set(n.folder_id, (map.get(n.folder_id) ?? 0) + 1);
+          }
+        }
+        return Array.from(map.entries()).map(([folder_id, cnt]) => ({ folder_id, cnt }));
+      }
+      if (s.includes('from notes n')) {
+        let filtered = notes.filter((n) => !n.is_deleted && !n.is_archived && !n.is_hidden);
+        if (s.includes('n.folder_id = ?')) {
+          const targetFolderId = params[0];
+          filtered = filtered.filter((n) => n.folder_id === targetFolderId);
+        } else if (s.includes('n.folder_id is null')) {
+          filtered = filtered.filter((n) => n.folder_id == null);
+        }
+        return filtered;
+      }
+      if (s.includes('from note_tags')) {
+        return [];
+      }
+      if (s.startsWith('select * from folders')) {
         return [...folders].sort((a, b) => a.sort_order - b.sort_order);
       }
       if (s.includes('from birthdays')) {
@@ -183,8 +218,39 @@ jest.mock('../db/database', () => {
         if (idx >= 0) birthdays.splice(idx, 1);
       }
     },
-    __seedNote: (noteId: string, folderId: string | null) => {
-      notes.push({ id: noteId, folder_id: folderId });
+    __seedNote: (noteId: string, folderId: string | null, title = 'Note') => {
+      const now = Date.now();
+      notes.push({
+        id: noteId,
+        folder_id: folderId,
+        title,
+        excerpt: '',
+        kind: 'note',
+        is_deleted: 0,
+        is_archived: 0,
+        is_hidden: 0,
+        is_pinned: 0,
+        is_favourite: 0,
+        is_locked: 0,
+        attachment_count: 0,
+        has_audio: 0,
+        has_pdf: 0,
+        checklist_summary: '',
+        is_shared: 0,
+        preview_override: null,
+        layout_override: null,
+        mood: null,
+        event_date: null,
+        location_name: null,
+        sort_order: 0,
+        created_at: now,
+        updated_at: now,
+        category_id: null,
+        color_hex: null,
+      });
+    },
+    __clearNotes: () => {
+      notes.length = 0;
     },
     __getNotes: () => notes,
   };
@@ -227,6 +293,12 @@ import {
 import { deriveAutoCredentialTitle, validateCredentialInput } from '../utils/vaultHelpers';
 import { scheduleBirthdayNotifications } from '../services/notifications';
 import { mapAppError } from '../utils/errors';
+import { buildGoogleRedirectUri } from '../services/googleDriveBackup';
+import {
+  getFolderNoteCounts,
+  getNotesCountsSummary,
+  queryNoteListItems,
+} from '../db/notesRepo';
 
 describe('MySpace Round 2 — Core Fixes & Features', () => {
   beforeEach(() => {
@@ -402,5 +474,41 @@ describe('MySpace Round 2 — Core Fixes & Features', () => {
       const mapped = mapAppError(c);
       expect(mapped.title + ' ' + mapped.message).not.toMatch(/SQL|foreign key|OAuth|Client ID|error code 19/i);
     }
+  });
+
+  test('9. Google Drive redirect URI uses reversed client scheme for Android OAuth IDs', () => {
+    expect(buildGoogleRedirectUri('123456789-abcdef.apps.googleusercontent.com')).toBe(
+      'com.googleusercontent.apps.123456789-abcdef:/oauth2redirect',
+    );
+  });
+
+  test('10. Root Notes query excludes foldered notes until a folder is opened', async () => {
+    const db: any = await getDatabase();
+    db.__clearNotes();
+
+    const folderWork = await createFolder({ name: 'WorkDocs' });
+    const folderTrips = await createFolder({ name: 'Trips' });
+
+    db.__seedNote('root_1', null, 'Root Quick Note');
+    db.__seedNote('work_1', folderWork.id, 'Work Spec');
+    db.__seedNote('work_2', folderWork.id, 'Work Budget');
+    db.__seedNote('trip_1', folderTrips.id, 'Kyoto Plan');
+
+    const rootNotes = await queryNoteListItems({ smartView: 'all', rootOnly: true });
+    expect(rootNotes.map((n) => n.id)).toEqual(['root_1']);
+
+    const workNotes = await queryNoteListItems({ smartView: 'all', folderId: folderWork.id });
+    expect(workNotes.map((n) => n.id)).toEqual(['work_1', 'work_2']);
+
+    const tripNotes = await queryNoteListItems({ smartView: 'all', folderId: folderTrips.id });
+    expect(tripNotes.map((n) => n.id)).toEqual(['trip_1']);
+
+    const folderCounts = await getFolderNoteCounts();
+    expect(folderCounts[folderWork.id]).toBe(2);
+    expect(folderCounts[folderTrips.id]).toBe(1);
+
+    const summary = await getNotesCountsSummary();
+    expect(summary.total).toBe(4);
+    expect(summary.root).toBe(1);
   });
 });
