@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -22,6 +23,8 @@ import {
   Eye,
   EyeOff,
   Fingerprint,
+  Folder,
+  FolderOpen,
   Heart,
   KeyRound,
   Lock,
@@ -53,7 +56,12 @@ import {
   syncUnlockedVaultToAutofill,
 } from '../services/autofillBridge';
 import { triggerHapticError, triggerHapticSuccess } from '../utils/haptics';
-import { deriveAutoCredentialTitle, validateCredentialInput } from '../utils/vaultHelpers';
+import {
+  deriveAutoCredentialTitle,
+  getVaultEntrySubtitle,
+  groupVaultEntries,
+  validateCredentialInput,
+} from '../utils/vaultHelpers';
 import { mapAppError } from '../utils/errors';
 import { createId } from '../utils/id';
 import { MorphSurface } from '../components/common/MorphSurface';
@@ -105,6 +113,7 @@ export function VaultScreen() {
   const [showFormPassword, setShowFormPassword] = useState(true);
   const [autofillSupported, setAutofillSupported] = useState(false);
   const [autofillEnabled, setAutofillEnabled] = useState(false);
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
   const [genOpen, setGenOpen] = useState(false);
   const [genLen, setGenLen] = useState(18);
   const [genOpts, setGenOpts] = useState({
@@ -143,9 +152,18 @@ export function VaultScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      refreshAutofillStatus();
-    }, [refreshAutofillStatus]),
+      loadVault();
+    }, [loadVault]),
   );
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && isPrivateUnlocked && masterKey) {
+        loadVault();
+      }
+    });
+    return () => sub.remove();
+  }, [isPrivateUnlocked, masterKey, loadVault]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -157,10 +175,24 @@ export function VaultScreen() {
         e.title.toLowerCase().includes(q) ||
         e.username.toLowerCase().includes(q) ||
         e.url.toLowerCase().includes(q) ||
+        (e.appName ?? '').toLowerCase().includes(q) ||
+        (e.appPackage ?? '').toLowerCase().includes(q) ||
         e.category.toLowerCase().includes(q)
       );
     });
   }, [entries, search, catFilter]);
+
+  const displayItems = useMemo(() => groupVaultEntries(filtered), [filtered]);
+
+  const toggleFolderExpanded = (key: string) => {
+    touchActivity();
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const handleCopy = async (secret: string, label: string) => {
     touchActivity();
@@ -229,6 +261,8 @@ export function VaultScreen() {
     const finalTitle = deriveAutoCredentialTitle({
       title: editing.title,
       url: editing.url,
+      appName: editing.appName,
+      appPackage: editing.appPackage,
       username: editing.username,
       category: editing.category,
     });
@@ -710,90 +744,168 @@ export function VaultScreen() {
             />
           ) : (
             <View style={{ gap: 10 }}>
-              {filtered.map((item) => {
-                const revealed = revealedIds.has(item.id);
-                const secretValue = item.password || item.pinCode || item.recoveryInfo;
-                return (
-                  <MorphSurface key={item.id} variant="card">
-                    <View style={styles.cardTop}>
-                      <View style={[styles.badge, { backgroundColor: `${item.colorHex}22` }]}>
-                        <KeyRound size={17} color={item.colorHex} />
-                      </View>
-                      <Pressable onPress={() => openExistingEntry(item)} style={{ flex: 1 }}>
-                        <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 15.5 }}>
-                          {item.title}
-                        </Text>
-                        <Text style={{ color: tokens.textSecondary, fontSize: 12.5 }}>
-                          {item.username || item.url || item.category}
-                        </Text>
-                      </Pressable>
-                      {item.isFavourite && <Heart size={15} color="#C94256" fill="#C94256" />}
-                    </View>
-
-                    {!!secretValue && (
-                      <View style={[styles.secretBox, { backgroundColor: tokens.surfaceInset }]}>
-                        <Text
-                          style={{
-                            color: tokens.text,
-                            fontFamily: 'monospace',
-                            fontSize: 13.5,
-                            flex: 1,
-                          }}
-                          numberOfLines={1}
-                        >
-                          {revealed ? secretValue : '••••••••••••'}
-                        </Text>
-                        <Pressable
-                          onPress={() => {
-                            touchActivity();
-                            setRevealedIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(item.id)) next.delete(item.id);
-                              else next.add(item.id);
-                              return next;
-                            });
-                          }}
-                          hitSlop={8}
-                        >
-                          {revealed ? (
-                            <EyeOff size={16} color={tokens.textSecondary} />
-                          ) : (
-                            <Eye size={16} color={tokens.textSecondary} />
-                          )}
+              {displayItems.map((node) => {
+                const renderCard = (item: VaultEntry, insideFolder = false) => {
+                  const revealed = revealedIds.has(item.id);
+                  const secretValue = item.password || item.pinCode || item.recoveryInfo;
+                  const cardContent = (
+                    <>
+                      <View style={styles.cardTop}>
+                        <View style={[styles.badge, { backgroundColor: `${item.colorHex}22` }]}>
+                          <KeyRound size={17} color={item.colorHex} />
+                        </View>
+                        <Pressable onPress={() => openExistingEntry(item)} style={{ flex: 1 }}>
+                          <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 15.5 }} numberOfLines={1}>
+                            {item.title}
+                          </Text>
+                          <Text style={{ color: tokens.textSecondary, fontSize: 12.5 }} numberOfLines={1}>
+                            {getVaultEntrySubtitle(item)}
+                          </Text>
                         </Pressable>
+                        {item.isFavourite && <Heart size={15} color="#C94256" fill="#C94256" />}
+                      </View>
+
+                      {!!secretValue && (
+                        <View style={[styles.secretBox, { backgroundColor: tokens.surfaceInset }]}>
+                          <Text
+                            style={{
+                              color: tokens.text,
+                              fontFamily: 'monospace',
+                              fontSize: 13.5,
+                              flex: 1,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {revealed ? secretValue : '••••••••••••'}
+                          </Text>
+                          <Pressable
+                            onPress={() => {
+                              touchActivity();
+                              setRevealedIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(item.id)) next.delete(item.id);
+                                else next.add(item.id);
+                                return next;
+                              });
+                            }}
+                            hitSlop={8}
+                          >
+                            {revealed ? (
+                              <EyeOff size={16} color={tokens.textSecondary} />
+                            ) : (
+                              <Eye size={16} color={tokens.textSecondary} />
+                            )}
+                          </Pressable>
+                        </View>
+                      )}
+
+                      <View style={styles.actionsRow}>
+                        {!!item.username && (
+                          <Pressable
+                            onPress={() => handleCopy(item.username, 'Username')}
+                            style={[styles.copyChip, { backgroundColor: tokens.surfaceInset }]}
+                          >
+                            <Copy size={13} color={tokens.textSecondary} />
+                            <Text style={{ color: tokens.text, fontSize: 12, fontWeight: '600' }}>
+                              Copy User
+                            </Text>
+                          </Pressable>
+                        )}
+                        {!!secretValue && (
+                          <Pressable
+                            onPress={() => handleCopy(secretValue, 'Secret')}
+                            style={[styles.copyChip, { backgroundColor: tokens.accentSoft }]}
+                          >
+                            <Copy size={13} color={tokens.accent} />
+                            <Text style={{ color: tokens.accent, fontSize: 12, fontWeight: '700' }}>
+                              Copy Secret
+                            </Text>
+                          </Pressable>
+                        )}
+                        <View style={{ flex: 1 }} />
+                        <Pressable onPress={() => openExistingEntry(item)} hitSlop={8}>
+                          <Text style={{ color: tokens.accent, fontSize: 12.5, fontWeight: '700' }}>
+                            Edit
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </>
+                  );
+
+                  if (insideFolder) {
+                    return (
+                      <View
+                        key={item.id}
+                        style={[
+                          styles.folderChildItem,
+                          { borderTopColor: tokens.divider, backgroundColor: tokens.surface },
+                        ]}
+                      >
+                        {cardContent}
+                      </View>
+                    );
+                  }
+                  return (
+                    <MorphSurface key={item.id} variant="card">
+                      {cardContent}
+                    </MorphSurface>
+                  );
+                };
+
+                if (node.kind === 'single') {
+                  return renderCard(node.entry, false);
+                }
+
+                const isOpen = search.trim().length > 0 || expandedFolders.has(node.key);
+                const accountSummary = node.entries
+                  .map((e) => e.username || e.title)
+                  .filter(Boolean)
+                  .slice(0, 3)
+                  .join(', ');
+
+                return (
+                  <MorphSurface key={node.key} variant="card" style={styles.folderGroupCard}>
+                    <Pressable
+                      onPress={() => toggleFolderExpanded(node.key)}
+                      style={styles.folderGroupHeader}
+                    >
+                      <View style={[styles.badge, { backgroundColor: `${node.colorHex}24` }]}>
+                        {isOpen ? (
+                          <FolderOpen size={18} color={node.colorHex} />
+                        ) : (
+                          <Folder size={18} color={node.colorHex} />
+                        )}
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <Text
+                            style={{ color: tokens.text, fontWeight: '700', fontSize: 15.5, flexShrink: 1 }}
+                            numberOfLines={1}
+                          >
+                            {node.label}
+                          </Text>
+                          <View style={[styles.folderCountPill, { backgroundColor: tokens.accentSoft }]}>
+                            <Text style={{ color: tokens.accent, fontSize: 11, fontWeight: '700' }}>
+                              {node.entries.length} saved
+                            </Text>
+                          </View>
+                        </View>
+                        <Text style={{ color: tokens.textSecondary, fontSize: 12 }} numberOfLines={1}>
+                          {accountSummary || node.subtitle}
+                        </Text>
+                      </View>
+                      {isOpen ? (
+                        <ChevronDown size={18} color={tokens.textSecondary} />
+                      ) : (
+                        <ChevronRight size={18} color={tokens.textSecondary} />
+                      )}
+                    </Pressable>
+
+                    {isOpen && (
+                      <View style={[styles.folderChildrenWrap, { borderLeftColor: `${node.colorHex}55` }]}>
+                        {node.entries.map((child) => renderCard(child, true))}
                       </View>
                     )}
-
-                    <View style={styles.actionsRow}>
-                      {!!item.username && (
-                        <Pressable
-                          onPress={() => handleCopy(item.username, 'Username')}
-                          style={[styles.copyChip, { backgroundColor: tokens.surfaceInset }]}
-                        >
-                          <Copy size={13} color={tokens.textSecondary} />
-                          <Text style={{ color: tokens.text, fontSize: 12, fontWeight: '600' }}>
-                            Copy User
-                          </Text>
-                        </Pressable>
-                      )}
-                      {!!secretValue && (
-                        <Pressable
-                          onPress={() => handleCopy(secretValue, 'Secret')}
-                          style={[styles.copyChip, { backgroundColor: tokens.accentSoft }]}
-                        >
-                          <Copy size={13} color={tokens.accent} />
-                          <Text style={{ color: tokens.accent, fontSize: 12, fontWeight: '700' }}>
-                            Copy Secret
-                          </Text>
-                        </Pressable>
-                      )}
-                      <View style={{ flex: 1 }} />
-                      <Pressable onPress={() => openExistingEntry(item)} hitSlop={8}>
-                        <Text style={{ color: tokens.accent, fontSize: 12.5, fontWeight: '700' }}>
-                          Edit
-                        </Text>
-                      </Pressable>
-                    </View>
                   </MorphSurface>
                 );
               })}
@@ -994,6 +1106,12 @@ export function VaultScreen() {
                       autoCapitalize="none"
                       style={[styles.field, { backgroundColor: tokens.surfaceInset, color: tokens.text, marginTop: 8 }]}
                     />
+
+                    {!!editing.appPackage && (
+                      <Text style={{ color: tokens.textSecondary, fontSize: 12, marginBottom: 8 }}>
+                        Linked app: {editing.appName ? `${editing.appName} (${editing.appPackage})` : editing.appPackage}
+                      </Text>
+                    )}
 
                     <TextInput
                       value={editing.title}
@@ -1334,5 +1452,31 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     borderRadius: 10,
     marginBottom: 8,
+  },
+  folderGroupCard: {
+    overflow: 'hidden',
+  },
+  folderGroupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  folderCountPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 99,
+  },
+  folderChildrenWrap: {
+    marginTop: 10,
+    paddingLeft: 10,
+    borderLeftWidth: 2,
+    gap: 8,
+  },
+  folderChildItem: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 10,
+    paddingBottom: 4,
+    paddingHorizontal: 8,
+    borderRadius: 10,
   },
 });

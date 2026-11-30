@@ -899,8 +899,26 @@ struct QuickMemoryVellumWidget: Widget {
 const withVellumWidgets = (config) => {
   // 1. Register / update all 8 Android AppWidgetProviders in AndroidManifest.xml
   config = withAndroidManifest(config, (mod) => {
-    const app = mod.modResults.manifest.application?.[0];
+    const manifest = mod.modResults.manifest;
+    const app = manifest.application?.[0];
     if (!app) return mod;
+
+    manifest.queries = manifest.queries || [];
+    let qBlock = manifest.queries[0];
+    if (!qBlock) {
+      qBlock = { intent: [] };
+      manifest.queries.push(qBlock);
+    }
+    qBlock.intent = qBlock.intent || [];
+    const hasLauncherQuery = qBlock.intent.some((i) =>
+      (i.action || []).some((a) => a.$?.['android:name'] === 'android.intent.action.MAIN'),
+    );
+    if (!hasLauncherQuery) {
+      qBlock.intent.push({
+        action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
+        category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+      });
+    }
     app.receiver = app.receiver || [];
     for (const spec of WIDGET_SPECS) {
       const className = `${WIDGET_PACKAGE}.${spec.name}`;

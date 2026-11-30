@@ -290,7 +290,13 @@ import {
   triggerHapticError,
   triggerHapticSelection,
 } from '../utils/haptics';
-import { deriveAutoCredentialTitle, validateCredentialInput } from '../utils/vaultHelpers';
+import {
+  deriveAutoCredentialTitle,
+  getVaultEntrySubtitle,
+  groupVaultEntries,
+  validateCredentialInput,
+} from '../utils/vaultHelpers';
+import type { VaultEntry } from '../types/models';
 import { scheduleBirthdayNotifications } from '../services/notifications';
 import { mapAppError } from '../utils/errors';
 import { buildGoogleRedirectUri } from '../services/googleDriveBackup';
@@ -510,5 +516,105 @@ describe('MySpace Round 2 — Core Fixes & Features', () => {
     const summary = await getNotesCountsSummary();
     expect(summary.total).toBe(4);
     expect(summary.root).toBe(1);
+  });
+
+  test('11. Vault derives app/website titles and groups multiple credentials per app or website into folders', () => {
+    expect(
+      deriveAutoCredentialTitle({
+        appName: 'Instagram',
+        appPackage: 'com.instagram.android',
+        username: 'maurya@gmail.com',
+      }),
+    ).toBe('Instagram');
+
+    expect(
+      deriveAutoCredentialTitle({
+        appPackage: 'in.amazon.mShop.android.shopping',
+        username: 'maurya@gmail.com',
+      }),
+    ).toBe('Amazon');
+
+    const now = Date.now();
+    const mk = (patch: Partial<VaultEntry> & { id: string; title: string }): VaultEntry => ({
+      category: 'websites',
+      iconName: 'key-round',
+      colorHex: '#6D68B5',
+      isFavourite: false,
+      createdAt: now,
+      updatedAt: now,
+      username: '',
+      password: 'secret',
+      url: '',
+      pinCode: '',
+      recoveryInfo: '',
+      notes: '',
+      customFields: [],
+      ...patch,
+    });
+
+    const entries: VaultEntry[] = [
+      mk({
+        id: 'g1',
+        title: 'accounts.google.com',
+        url: 'https://accounts.google.com',
+        username: 'personal@gmail.com',
+      }),
+      mk({
+        id: 'ig1',
+        title: 'Instagram',
+        category: 'apps',
+        appPackage: 'com.instagram.android',
+        appName: 'Instagram',
+        username: '@main_handle',
+      }),
+      mk({
+        id: 'gh1',
+        title: 'github.com',
+        url: 'https://github.com',
+        username: 'dev@github.com',
+      }),
+      mk({
+        id: 'g2',
+        title: 'mail.google.com',
+        url: 'https://mail.google.com',
+        username: 'work@gmail.com',
+      }),
+      mk({
+        id: 'ig2',
+        title: 'Instagram',
+        category: 'apps',
+        appPackage: 'com.instagram.android',
+        appName: 'Instagram',
+        username: '@work_handle',
+      }),
+    ];
+
+    expect(getVaultEntrySubtitle(entries[1])).toBe('@main_handle · Instagram');
+    expect(getVaultEntrySubtitle(entries[2])).toBe('dev@github.com');
+    expect(
+      getVaultEntrySubtitle(
+        mk({ id: 'custom_gh', title: 'Work GitHub', url: 'https://github.com', username: 'dev@github.com' }),
+      ),
+    ).toBe('dev@github.com · github.com');
+
+    const grouped = groupVaultEntries(entries);
+    expect(grouped).toHaveLength(3);
+
+    expect(grouped[0].kind).toBe('folder');
+    if (grouped[0].kind === 'folder') {
+      expect(grouped[0].label).toBe('google.com');
+      expect(grouped[0].entries.map((e) => e.id)).toEqual(['g1', 'g2']);
+    }
+
+    expect(grouped[1].kind).toBe('folder');
+    if (grouped[1].kind === 'folder') {
+      expect(grouped[1].label).toBe('Instagram');
+      expect(grouped[1].entries.map((e) => e.id)).toEqual(['ig1', 'ig2']);
+    }
+
+    expect(grouped[2].kind).toBe('single');
+    if (grouped[2].kind === 'single') {
+      expect(grouped[2].entry.id).toBe('gh1');
+    }
   });
 });

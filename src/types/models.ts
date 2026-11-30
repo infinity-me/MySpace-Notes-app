@@ -447,6 +447,8 @@ export interface VaultEntryPayload {
   username: string;
   password: string;
   url: string;
+  appPackage?: string;
+  appName?: string;
   pinCode: string;
   recoveryInfo: string;
   notes: string;

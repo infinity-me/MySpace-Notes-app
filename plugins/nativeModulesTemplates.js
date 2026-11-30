@@ -194,6 +194,8 @@ data class AutofillEntry(
   val title: String,
   val domain: String,
   val packageName: String,
+  val appName: String = "",
+  val isWebsite: Boolean = true,
   val username: String,
   val passwordEnc: String,
   val updatedAt: Long
@@ -204,6 +206,44 @@ object MySpaceAutofillStore {
   private const val KEY_ENTRIES = "entries_json"
   private const val KEY_PENDING = "pending_saves_json"
   private const val KEY_ALIAS = "myspace_autofill_ks_key_v1"
+
+  private val BROWSER_PACKAGES = setOf(
+    "com.android.chrome",
+    "com.chrome.beta",
+    "com.chrome.dev",
+    "com.chrome.canary",
+    "com.sec.android.app.sbrowser",
+    "com.sec.android.app.sbrowser.beta",
+    "org.mozilla.firefox",
+    "org.mozilla.firefox_beta",
+    "org.mozilla.fenix",
+    "org.mozilla.focus",
+    "com.microsoft.emmx",
+    "com.microsoft.emmx.beta",
+    "com.brave.browser",
+    "com.brave.browser_beta",
+    "com.opera.browser",
+    "com.opera.mini.native",
+    "com.opera.gx",
+    "com.duckduckgo.mobile.android",
+    "com.kiwibrowser.browser",
+    "com.vivaldi.browser",
+    "com.ucmobile.intl",
+    "com.android.browser"
+  )
+
+  private val GENERIC_PKG_SEGMENTS = setOf(
+    "com", "org", "net", "io", "in", "co", "uk", "de", "app", "android",
+    "mobile", "client", "release", "debug", "lite", "pro", "free", "ui"
+  )
+
+  fun isKnownBrowser(packageName: String): Boolean {
+    val pkg = packageName.trim().lowercase()
+    return pkg in BROWSER_PACKAGES ||
+      pkg.startsWith("org.mozilla.") ||
+      pkg.startsWith("com.chrome.") ||
+      pkg.contains("browser")
+  }
 
   private fun getOrCreateKey(): SecretKey {
     val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -255,6 +295,8 @@ object MySpaceAutofillStore {
             title = o.optString("title"),
             domain = o.optString("domain"),
             packageName = o.optString("packageName"),
+            appName = o.optString("appName", ""),
+            isWebsite = o.optBoolean("isWebsite", true),
             username = o.optString("username"),
             passwordEnc = o.optString("passwordEnc"),
             updatedAt = o.optLong("updatedAt", 0L)
@@ -276,6 +318,8 @@ object MySpaceAutofillStore {
           put("title", e.title)
           put("domain", e.domain)
           put("packageName", e.packageName)
+          put("appName", e.appName)
+          put("isWebsite", e.isWebsite)
           put("username", e.username)
           put("passwordEnc", e.passwordEnc)
           put("updatedAt", e.updatedAt)
@@ -283,6 +327,32 @@ object MySpaceAutofillStore {
       )
     }
     return arr.toString()
+  }
+
+  private fun fallbackPackageLabel(packageName: String): String {
+    val parts = packageName.trim().split('.').filter { it.isNotBlank() }
+    if (parts.isEmpty()) return ""
+    val meaningful = parts.firstOrNull { !GENERIC_PKG_SEGMENTS.contains(it.lowercase()) }
+      ?: parts.lastOrNull { it.lowercase() != "android" }
+      ?: parts.last()
+    return meaningful.replaceFirstChar { it.uppercase() }
+  }
+
+  fun resolveInstalledAppName(context: Context, packageName: String): String {
+    val pkg = packageName.trim()
+    if (pkg.isEmpty() || pkg == "android" || pkg == "com.android.systemui") return ""
+    return try {
+      val pm = context.packageManager
+      val appInfo = pm.getApplicationInfo(pkg, 0)
+      val label = pm.getApplicationLabel(appInfo)?.toString()?.trim() ?: ""
+      if (label.isNotEmpty() && !label.equals(pkg, ignoreCase = true)) {
+        label
+      } else {
+        fallbackPackageLabel(pkg)
+      }
+    } catch (_: Exception) {
+      fallbackPackageLabel(pkg)
+    }
   }
 
   fun syncFromVault(context: Context, entriesJson: String) {
@@ -295,12 +365,16 @@ object MySpaceAutofillStore {
       if (pwd.isEmpty() && user.isEmpty()) continue
       val rawUrl = o.optString("url", "")
       val domain = extractDomain(rawUrl)
+      val pkg = o.optString("packageName", "").trim()
+      val appNm = o.optString("appName", "").trim()
       next.add(
         AutofillEntry(
           id = o.optString("id", UUID.randomUUID().toString()),
-          title = o.optString("title", domain.ifEmpty { user.ifEmpty { "Saved Login" } }),
+          title = o.optString("title", domain.ifEmpty { appNm.ifEmpty { user.ifEmpty { "Saved Login" } } }),
           domain = domain,
-          packageName = o.optString("packageName", ""),
+          packageName = pkg,
+          appName = appNm,
+          isWebsite = domain.isNotEmpty() || pkg.isEmpty(),
           username = user,
           passwordEnc = encryptSecret(pwd),
           updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
@@ -323,18 +397,37 @@ object MySpaceAutofillStore {
     if (password.isEmpty() && username.isEmpty()) return
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val cleanDomain = extractDomain(domain)
+    val cleanPkg = packageName.trim().let {
+      if (it == "android" || it == "com.android.systemui") "" else it
+    }
+    val fromBrowser = cleanPkg.isNotEmpty() && isKnownBrowser(cleanPkg)
+    val resolvedApp = if (!fromBrowser && cleanPkg.isNotEmpty()) {
+      resolveInstalledAppName(context, cleanPkg)
+    } else {
+      ""
+    }
+    val isWeb = cleanDomain.isNotEmpty()
+    val storedPkg = if (isWeb && fromBrowser) "" else cleanPkg
+
     val autoTitle = when {
-      cleanDomain.isNotEmpty() -> cleanDomain.replaceFirstChar { it.uppercase() }
+      cleanDomain.isNotEmpty() && resolvedApp.isNotEmpty() && !cleanDomain.contains(resolvedApp, true) ->
+        "${'$'}resolvedApp · ${'$'}cleanDomain"
+      cleanDomain.isNotEmpty() -> cleanDomain
+      resolvedApp.isNotEmpty() -> resolvedApp
+      storedPkg.isNotEmpty() -> fallbackPackageLabel(storedPkg)
+      cleanPkg.isNotEmpty() -> resolveInstalledAppName(context, cleanPkg).ifEmpty { cleanPkg }
       username.isNotEmpty() -> username
-      packageName.isNotEmpty() -> packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
       else -> "New Credential"
     }
+
     val now = System.currentTimeMillis()
     val entry = AutofillEntry(
       id = "af_${'$'}{UUID.randomUUID().toString().take(8)}",
       title = autoTitle,
-      domain = cleanDomain.ifEmpty { packageName },
-      packageName = packageName,
+      domain = cleanDomain,
+      packageName = storedPkg,
+      appName = resolvedApp,
+      isWebsite = isWeb,
       username = username,
       passwordEnc = encryptSecret(password),
       updatedAt = now
@@ -342,13 +435,22 @@ object MySpaceAutofillStore {
 
     val current = parseEntries(prefs.getString(KEY_ENTRIES, null))
       .filterNot {
-        (it.domain.equals(entry.domain, true) || it.packageName.equals(packageName, true)) &&
-          it.username.equals(username, true)
+        val sameTarget =
+          (entry.domain.isNotEmpty() && it.domain.equals(entry.domain, true)) ||
+          (entry.packageName.isNotEmpty() && it.packageName.equals(entry.packageName, true))
+        sameTarget && it.username.equals(username, true)
       }
       .toMutableList()
     current.add(0, entry)
 
-    val pending = parseEntries(prefs.getString(KEY_PENDING, null)).toMutableList()
+    val pending = parseEntries(prefs.getString(KEY_PENDING, null))
+      .filterNot {
+        val sameTarget =
+          (entry.domain.isNotEmpty() && it.domain.equals(entry.domain, true)) ||
+          (entry.packageName.isNotEmpty() && it.packageName.equals(entry.packageName, true))
+        sameTarget && it.username.equals(username, true)
+      }
+      .toMutableList()
     pending.add(entry)
 
     prefs.edit()
@@ -361,11 +463,12 @@ object MySpaceAutofillStore {
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val all = parseEntries(prefs.getString(KEY_ENTRIES, null))
     val cleanDom = extractDomain(webDomain ?: "")
-    val pkg = packageName?.lowercase() ?: ""
+    val pkg = packageName?.trim()?.lowercase() ?: ""
+    val fromBrowser = pkg.isNotEmpty() && isKnownBrowser(pkg)
     val exact = all.filter { e ->
       (cleanDom.isNotEmpty() && e.domain.isNotEmpty() &&
         (cleanDom.contains(e.domain, true) || e.domain.contains(cleanDom, true))) ||
-      (pkg.isNotEmpty() && e.packageName.equals(pkg, true))
+      (!fromBrowser && pkg.isNotEmpty() && e.packageName.equals(pkg, true))
     }
     return if (exact.isNotEmpty()) exact else all.take(5)
   }
@@ -385,7 +488,10 @@ object MySpaceAutofillStore {
         JSONObject().apply {
           put("id", p.id)
           put("title", p.title)
-          put("url", if (p.domain.contains('.')) "https://${'$'}{p.domain}" else p.domain)
+          put("url", if (p.isWebsite && p.domain.contains('.')) "https://${'$'}{p.domain}" else "")
+          put("appPackage", p.packageName)
+          put("appName", p.appName)
+          put("category", if (p.isWebsite) "websites" else "apps")
           put("username", p.username)
           put("password", decryptSecret(p.passwordEnc))
           put("updatedAt", p.updatedAt)
@@ -400,13 +506,22 @@ object MySpaceAutofillStore {
     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
   }
 
-  private fun extractDomain(raw: String): String {
-    val clean = raw.trim().lowercase()
+  fun extractDomain(raw: String): String {
+    val trimmed = raw.trim().lowercase()
+    if (trimmed.isEmpty() || trimmed.contains(' ')) return ""
+    val noScheme = trimmed
       .removePrefix("https://")
       .removePrefix("http://")
-      .removePrefix("www.")
+    val hostPort = noScheme
       .substringBefore('/')
       .substringBefore('?')
+      .substringBefore('#')
+    val clean = hostPort
+      .substringAfter('@', missingDelimiterValue = hostPort)
+      .removePrefix("www.")
+      .substringBefore(':')
+      .trim()
+    if (clean.isEmpty() || !clean.contains('.')) return ""
     return clean
   }
 }
@@ -445,14 +560,28 @@ class MySpaceAutofillService : AutofillService() {
     var passwordId: AutofillId? = null,
     var passwordValue: String = "",
     var webDomain: String = "",
+    var urlBarDomain: String = "",
     var packageName: String = ""
-  )
+  ) {
+    val effectiveDomain: String
+      get() = webDomain.ifEmpty { urlBarDomain }
+  }
+
+  private fun isIgnoredPackage(pkg: String?): Boolean {
+    if (pkg.isNullOrBlank()) return true
+    val lower = pkg.lowercase()
+    return lower == "android" ||
+      lower == "com.android.systemui" ||
+      lower.contains("inputmethod") ||
+      lower.contains("gboard")
+  }
 
   private fun traverseNode(node: AssistStructure.ViewNode, out: ParsedLoginFields) {
     if (out.webDomain.isEmpty() && !node.webDomain.isNullOrEmpty()) {
-      out.webDomain = node.webDomain ?: ""
+      val dom = MySpaceAutofillStore.extractDomain(node.webDomain ?: "")
+      if (dom.isNotEmpty()) out.webDomain = dom
     }
-    if (out.packageName.isEmpty() && !node.idPackage.isNullOrEmpty()) {
+    if (isIgnoredPackage(out.packageName) && !isIgnoredPackage(node.idPackage)) {
       out.packageName = node.idPackage ?: ""
     }
 
@@ -464,6 +593,23 @@ class MySpaceAutofillService : AutofillService() {
     val hintText = (node.hint ?: "").lowercase()
     val resIdEntry = (node.idEntry ?: "").lowercase()
     val inputType = node.inputType
+
+    if (out.urlBarDomain.isEmpty() &&
+      (resIdEntry.contains("url_bar") ||
+        resIdEntry.contains("location_bar") ||
+        resIdEntry.contains("address_bar") ||
+        resIdEntry.contains("omnibox") ||
+        resIdEntry == "url" ||
+        resIdEntry.endsWith("url_view") ||
+        resIdEntry.endsWith("url_field"))
+    ) {
+      val barText = node.text?.toString() ?: ""
+      val candidate = MySpaceAutofillStore.extractDomain(barText)
+      if (candidate.isNotEmpty()) {
+        out.urlBarDomain = candidate
+      }
+    }
+
     val isPasswordInput =
       (inputType and InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
       (inputType and InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
@@ -485,23 +631,38 @@ class MySpaceAutofillService : AutofillService() {
 
       val isUserField =
         !isPwdField && (
-          hints.any { it.contains("username") || it.contains("email") || it.contains("phone") } ||
+          hints.any {
+            it.contains("username") || it.contains("email") || it.contains("phone")
+          } ||
           htmlType == "email" ||
           (inputType and InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
           (inputType and InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
           resIdEntry.contains("user") ||
           resIdEntry.contains("email") ||
           resIdEntry.contains("login") ||
+          resIdEntry.contains("account") ||
+          resIdEntry.contains("identifier") ||
+          resIdEntry.contains("phone") ||
+          resIdEntry.contains("mobile") ||
           hintText.contains("email") ||
-          hintText.contains("username")
+          hintText.contains("username") ||
+          hintText.contains("phone") ||
+          hintText.contains("mobile") ||
+          hintText.contains("account")
         )
 
       if (isPwdField && out.passwordId == null) {
         out.passwordId = aid
         out.passwordValue = textVal
+        if (!isIgnoredPackage(node.idPackage)) {
+          out.packageName = node.idPackage ?: out.packageName
+        }
       } else if (isUserField && out.usernameId == null) {
         out.usernameId = aid
         out.usernameValue = textVal
+        if (isIgnoredPackage(out.packageName) && !isIgnoredPackage(node.idPackage)) {
+          out.packageName = node.idPackage ?: ""
+        }
       }
     }
 
@@ -511,7 +672,8 @@ class MySpaceAutofillService : AutofillService() {
   }
 
   private fun parseStructure(structure: AssistStructure): ParsedLoginFields {
-    val fields = ParsedLoginFields(packageName = structure.activityComponent?.packageName ?: "")
+    val actPkg = structure.activityComponent?.packageName ?: ""
+    val fields = ParsedLoginFields(packageName = if (isIgnoredPackage(actPkg)) "" else actPkg)
     for (i in 0 until structure.windowNodeCount) {
       val win = structure.getWindowNodeAt(i)
       win.rootViewNode?.let { traverseNode(it, fields) }
@@ -543,7 +705,7 @@ class MySpaceAutofillService : AutofillService() {
     }
 
     val responseBuilder = FillResponse.Builder()
-    val matches = MySpaceAutofillStore.findMatches(this, fields.webDomain, fields.packageName)
+    val matches = MySpaceAutofillStore.findMatches(this, fields.effectiveDomain, fields.packageName)
 
     var datasetCount = 0
     for (entry in matches) {
@@ -589,19 +751,46 @@ class MySpaceAutofillService : AutofillService() {
   }
 
   override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-    val latest = request.fillContexts.lastOrNull()?.structure
-    if (latest == null) {
+    if (request.fillContexts.isEmpty()) {
       callback.onSuccess()
       return
     }
-    val fields = parseStructure(latest)
-    if (fields.packageName != packageName && (fields.passwordValue.isNotEmpty() || fields.usernameValue.isNotEmpty())) {
+    var capturedUsername = ""
+    var capturedPassword = ""
+    var capturedDomain = ""
+    var capturedUrlBar = ""
+    var capturedPkg = ""
+
+    // Scan newest to oldest so multi-step logins (email screen -> password screen)
+    // and redirect transitions preserve both credentials and site/app identity.
+    for (fc in request.fillContexts.asReversed()) {
+      val st = fc.structure ?: continue
+      val parsed = parseStructure(st)
+      if (capturedPassword.isEmpty() && parsed.passwordValue.isNotEmpty()) {
+        capturedPassword = parsed.passwordValue
+      }
+      if (capturedUsername.isEmpty() && parsed.usernameValue.isNotEmpty()) {
+        capturedUsername = parsed.usernameValue
+      }
+      if (capturedDomain.isEmpty() && parsed.webDomain.isNotEmpty()) {
+        capturedDomain = parsed.webDomain
+      }
+      if (capturedUrlBar.isEmpty() && parsed.urlBarDomain.isNotEmpty()) {
+        capturedUrlBar = parsed.urlBarDomain
+      }
+      if (capturedPkg.isEmpty() && !isIgnoredPackage(parsed.packageName)) {
+        capturedPkg = parsed.packageName
+      }
+    }
+
+    val finalDomain = capturedDomain.ifEmpty { capturedUrlBar }
+    if (capturedPkg != packageName && (capturedPassword.isNotEmpty() || capturedUsername.isNotEmpty())) {
       MySpaceAutofillStore.saveCapturedCredential(
         context = this,
-        domain = fields.webDomain,
-        packageName = fields.packageName,
-        username = fields.usernameValue,
-        password = fields.passwordValue
+        domain = finalDomain,
+        packageName = capturedPkg,
+        username = capturedUsername,
+        password = capturedPassword
       )
     }
     callback.onSuccess()
