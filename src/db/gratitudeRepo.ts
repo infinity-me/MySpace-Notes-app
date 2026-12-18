@@ -2,6 +2,7 @@ import { getDatabase } from './database';
 import { GratitudeEntry, MoodType } from '../types/models';
 import { createId } from '../utils/id';
 import { toDateISO } from '../utils/date';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 interface GratitudeRow {
   id: string;
@@ -59,7 +60,7 @@ export async function addGratitudeEntry(input: {
     now,
   );
 
-  return {
+  const createdEntry: GratitudeEntry = {
     id,
     content: trimmed,
     dateISO,
@@ -69,6 +70,8 @@ export async function addGratitudeEntry(input: {
     createdAt: now,
     updatedAt: now,
   };
+  enqueueLocalSyncOp('gratitude', id, 'upsert', createdEntry as unknown as Record<string, unknown>);
+  return createdEntry;
 }
 
 export async function updateGratitudeEntry(
@@ -105,7 +108,7 @@ export async function updateGratitudeEntry(
     id,
   );
 
-  return {
+  const updatedEntry: GratitudeEntry = {
     ...mapRow(existing),
     content: nextContent,
     dateISO: nextDate,
@@ -113,6 +116,8 @@ export async function updateGratitudeEntry(
     category: nextCategory,
     updatedAt: now,
   };
+  enqueueLocalSyncOp('gratitude', id, 'upsert', updatedEntry as unknown as Record<string, unknown>);
+  return updatedEntry;
 }
 
 export async function listGratitudeEntries(options?: {
@@ -145,6 +150,7 @@ export async function listGratitudeEntries(options?: {
 export async function deleteGratitudeEntry(id: string): Promise<void> {
   const db = await getDatabase();
   await db.runAsync('DELETE FROM gratitude_entries WHERE id = ?', id);
+  enqueueLocalSyncOp('gratitude', id, 'delete', { id });
 }
 
 /**

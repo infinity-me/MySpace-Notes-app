@@ -1,6 +1,7 @@
 import { getDatabase } from './database';
 import { StickyChecklistRow, StickyNote, StickySize } from '../types/models';
 import { createId } from '../utils/id';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 export async function listStickyNotes(): Promise<StickyNote[]> {
   const db = await getDatabase();
@@ -110,10 +111,12 @@ export async function upsertStickyNote(
     merged.createdAt,
     merged.updatedAt,
   );
+  enqueueLocalSyncOp('sticky', merged.id, 'upsert', merged as unknown as Record<string, unknown>);
   return merged;
 }
 
 export async function deleteStickyNote(id: string): Promise<void> {
   const db = await getDatabase();
   await db.runAsync('DELETE FROM sticky_notes WHERE id = ?', id);
+  enqueueLocalSyncOp('sticky', id, 'delete', { id });
 }

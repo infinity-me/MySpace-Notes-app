@@ -60,6 +60,9 @@ import {
 import { formatDurationMs } from '../../utils/date';
 import { mapAppError } from '../../utils/errors';
 import { MorphSurface } from '../common/MorphSurface';
+import { LinkPreviewCard } from '../links/LinkPreviewCard';
+import { fetchRichLinkPreview } from '../../services/linkPreviews';
+import { upsertNoteLinkPreview } from '../../db/linksRepo';
 
 interface AttachmentStripProps {
   noteId: string;
@@ -687,41 +690,36 @@ export function AttachmentStrip({
       {links.length > 0 && (
         <View style={{ gap: 8, marginTop: 8 }}>
           {links.map((lk) => (
-            <MorphSurface key={lk.id} variant="card" noPadding style={styles.docRow}>
-              <Pressable
-                onPress={() => Linking.openURL(lk.url).catch(() => {})}
-                style={styles.docMain}
-              >
-                {lk.imageUrl ? (
-                  <Image
-                    source={{ uri: lk.imageUrl }}
-                    style={styles.linkThumb}
-                    contentFit="cover"
-                  />
-                ) : (
-                  <View style={[styles.docIcon, { backgroundColor: tokens.accentSoft }]}>
-                    <Link2 size={16} color={tokens.accent} />
-                  </View>
-                )}
-                <View style={{ flex: 1 }}>
-                  <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 13.5 }} numberOfLines={1}>
-                    {lk.title}
-                  </Text>
-                  <Text style={{ color: tokens.accent, fontSize: 11.5 }} numberOfLines={1}>
-                    {lk.domain}
-                  </Text>
-                </View>
-              </Pressable>
-              <Pressable
-                onPress={async () => {
-                  await deleteLinkPreviewRecord(lk.id, noteId);
-                  await onRefreshAttachments();
-                }}
-                style={{ padding: 6 }}
-              >
-                <Trash2 size={15} color={tokens.danger} />
-              </Pressable>
-            </MorphSurface>
+            <LinkPreviewCard
+              key={lk.id}
+              title={lk.title}
+              description={lk.description}
+              url={lk.url}
+              domain={lk.domain}
+              imageUrl={lk.imageUrl}
+              cachedThumbUri={lk.cachedThumbUri}
+              faviconUrl={lk.faviconUrl}
+              compact
+              onRefresh={async () => {
+                const meta = await fetchRichLinkPreview(lk.url, { allowNetwork: true });
+                await upsertNoteLinkPreview(noteId, {
+                  id: lk.id,
+                  url: meta.url,
+                  title: meta.title,
+                  description: meta.description,
+                  imageUrl: meta.imageUrl ?? undefined,
+                  cachedThumbUri: meta.cachedThumbUri,
+                  faviconUrl: meta.faviconUrl,
+                  domain: meta.domain,
+                  fetchedAt: meta.fetchedAt,
+                });
+                await onRefreshAttachments();
+              }}
+              onRemove={async () => {
+                await deleteLinkPreviewRecord(lk.id, noteId);
+                await onRefreshAttachments();
+              }}
+            />
           ))}
         </View>
       )}

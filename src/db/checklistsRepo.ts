@@ -1,16 +1,22 @@
 import { getDatabase } from './database';
 import { ChecklistItem, ChecklistList, PriorityLevel } from '../types/models';
 import { createId } from '../utils/id';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 export async function listChecklists(): Promise<ChecklistList[]> {
   const db = await getDatabase();
   const listRows = await db.getAllAsync<{
     id: string;
     title: string;
+    description?: string;
     category_id: string | null;
+    tags_json?: string;
+    due_date?: string | null;
     color_hex: string;
     sort_mode: string;
     is_pinned: number;
+    is_favourite?: number;
+    is_archived?: number;
     linked_note_id: string | null;
     is_sample: number;
     created_at: number;
@@ -52,26 +58,44 @@ export async function listChecklists(): Promise<ChecklistList[]> {
     itemsByList.set(r.list_id, arr);
   }
 
-  return listRows.map((l) => ({
-    id: l.id,
-    title: l.title,
-    categoryId: l.category_id,
-    colorHex: l.color_hex,
-    sortMode: (l.sort_mode as ChecklistList['sortMode']) || 'manual',
-    isPinned: Boolean(l.is_pinned),
-    linkedNoteId: l.linked_note_id,
-    isSample: Boolean(l.is_sample),
-    items: itemsByList.get(l.id) ?? [],
-    createdAt: l.created_at,
-    updatedAt: l.updated_at,
-  }));
+  return listRows.map((l) => {
+    let tags: string[] = [];
+    try {
+      const parsed = JSON.parse(l.tags_json || '[]');
+      if (Array.isArray(parsed)) tags = parsed;
+    } catch {
+      tags = [];
+    }
+    return {
+      id: l.id,
+      title: l.title,
+      description: l.description ?? '',
+      categoryId: l.category_id,
+      tags,
+      dueDate: l.due_date ?? null,
+      colorHex: l.color_hex,
+      sortMode: (l.sort_mode as ChecklistList['sortMode']) || 'manual',
+      isPinned: Boolean(l.is_pinned),
+      isFavourite: Boolean(l.is_favourite),
+      isArchived: Boolean(l.is_archived),
+      linkedNoteId: l.linked_note_id,
+      isSample: Boolean(l.is_sample),
+      items: itemsByList.get(l.id) ?? [],
+      createdAt: l.created_at,
+      updatedAt: l.updated_at,
+    };
+  });
 }
 
 export async function createChecklistList(input: {
   title: string;
+  description?: string;
   categoryId?: string | null;
+  tags?: string[];
+  dueDate?: string | null;
   colorHex?: string;
   isPinned?: boolean;
+  isFavourite?: boolean;
   isSample?: boolean;
 }): Promise<ChecklistList> {
   const db = await getDatabase();
@@ -79,10 +103,15 @@ export async function createChecklistList(input: {
   const list: ChecklistList = {
     id: createId('chklist'),
     title: input.title.trim() || 'Untitled List',
+    description: input.description ?? '',
     categoryId: input.categoryId ?? null,
+    tags: input.tags ?? [],
+    dueDate: input.dueDate ?? null,
     colorHex: input.colorHex ?? '#3E8473',
     sortMode: 'manual',
     isPinned: Boolean(input.isPinned),
+    isFavourite: Boolean(input.isFavourite),
+    isArchived: false,
     linkedNoteId: null,
     isSample: Boolean(input.isSample),
     items: [],
@@ -90,24 +119,45 @@ export async function createChecklistList(input: {
     updatedAt: now,
   };
   await db.runAsync(
-    `INSERT INTO checklist_lists (id, title, category_id, color_hex, sort_mode, is_pinned, linked_note_id, is_sample, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    `INSERT INTO checklist_lists (
+      id, title, description, category_id, tags_json, due_date, color_hex, sort_mode,
+      is_pinned, is_favourite, is_archived, linked_note_id, is_sample, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
     list.id,
     list.title,
+    list.description ?? '',
     list.categoryId,
+    JSON.stringify(list.tags ?? []),
+    list.dueDate ?? null,
     list.colorHex,
     list.sortMode,
     list.isPinned ? 1 : 0,
+    list.isFavourite ? 1 : 0,
     list.isSample ? 1 : 0,
     now,
     now,
   );
+  enqueueLocalSyncOp('checklist', list.id, 'upsert', list as unknown as Record<string, unknown>);
   return list;
 }
 
 export async function updateChecklistList(
   id: string,
-  patch: Partial<Pick<ChecklistList, 'title' | 'colorHex' | 'sortMode' | 'isPinned' | 'categoryId'>>,
+  patch: Partial<
+    Pick<
+      ChecklistList,
+      | 'title'
+      | 'description'
+      | 'colorHex'
+      | 'sortMode'
+      | 'isPinned'
+      | 'isFavourite'
+      | 'isArchived'
+      | 'categoryId'
+      | 'tags'
+      | 'dueDate'
+    >
+  >,
 ): Promise<void> {
   const db = await getDatabase();
   const sets: string[] = ['updated_at = ?'];
@@ -115,6 +165,10 @@ export async function updateChecklistList(
   if (patch.title !== undefined) {
     sets.push('title = ?');
     vals.push(patch.title);
+  }
+  if (patch.description !== undefined) {
+    sets.push('description = ?');
+    vals.push(patch.description);
   }
   if (patch.colorHex !== undefined) {
     sets.push('color_hex = ?');
@@ -128,9 +182,25 @@ export async function updateChecklistList(
     sets.push('is_pinned = ?');
     vals.push(patch.isPinned ? 1 : 0);
   }
+  if (patch.isFavourite !== undefined) {
+    sets.push('is_favourite = ?');
+    vals.push(patch.isFavourite ? 1 : 0);
+  }
+  if (patch.isArchived !== undefined) {
+    sets.push('is_archived = ?');
+    vals.push(patch.isArchived ? 1 : 0);
+  }
   if (patch.categoryId !== undefined) {
     sets.push('category_id = ?');
     vals.push(patch.categoryId);
+  }
+  if (patch.tags !== undefined) {
+    sets.push('tags_json = ?');
+    vals.push(JSON.stringify(patch.tags));
+  }
+  if (patch.dueDate !== undefined) {
+    sets.push('due_date = ?');
+    vals.push(patch.dueDate);
   }
   vals.push(id);
   await db.runAsync(`UPDATE checklist_lists SET ${sets.join(', ')} WHERE id = ?`, ...vals);
@@ -139,6 +209,7 @@ export async function updateChecklistList(
 export async function deleteChecklistList(id: string): Promise<void> {
   const db = await getDatabase();
   await db.runAsync('DELETE FROM checklist_lists WHERE id = ?', id);
+  enqueueLocalSyncOp('checklist', id, 'delete', { id });
 }
 
 export async function addChecklistItem(input: {
@@ -285,17 +356,114 @@ export async function reorderChecklistItems(listId: string, orderedIds: string[]
   });
 }
 
-export async function searchChecklists(query: string): Promise<ChecklistList[]> {
-  const all = await listChecklists();
-  const q = query.trim().toLowerCase();
-  if (!q) return all;
-  return all.filter(
-    (l) =>
+export type ChecklistFilterMode =
+  | 'all'
+  | 'active'
+  | 'completed'
+  | 'pinned'
+  | 'favourite'
+  | 'archived'
+  | 'due';
+
+export type ChecklistListSortMode =
+  | 'updated_desc'
+  | 'created_desc'
+  | 'alpha_asc'
+  | 'completion_desc'
+  | 'due_asc'
+  | 'priority_desc';
+
+const PRIORITY_RANK: Record<PriorityLevel, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+export function getChecklistCompletionPct(list: ChecklistList): number {
+  if (list.items.length === 0) return 0;
+  const done = list.items.filter((i) => i.completed).length;
+  return Math.round((done / list.items.length) * 100);
+}
+
+export function filterAndSortChecklistLists(
+  all: ChecklistList[],
+  opts: {
+    query?: string;
+    filter?: ChecklistFilterMode;
+    categoryId?: string | null;
+    categoryNamesMap?: Record<string, string>;
+    sortBy?: ChecklistListSortMode;
+  } = {},
+): ChecklistList[] {
+  const q = (opts.query ?? '').trim().toLowerCase();
+  const filter = opts.filter ?? 'all';
+  const catNames = opts.categoryNamesMap ?? {};
+
+  const filtered = all.filter((l) => {
+    const isArchived = Boolean(l.isArchived);
+    if (filter === 'archived') {
+      if (!isArchived) return false;
+    } else if (isArchived) {
+      return false;
+    }
+
+    const total = l.items.length;
+    const done = l.items.filter((i) => i.completed).length;
+    const isCompleted = total > 0 && done === total;
+
+    if (filter === 'active' && isCompleted) return false;
+    if (filter === 'completed' && !isCompleted) return false;
+    if (filter === 'pinned' && !l.isPinned) return false;
+    if (filter === 'favourite' && !l.isFavourite) return false;
+    if (filter === 'due' && !l.dueDate && !l.items.some((i) => Boolean(i.dueDate))) return false;
+    if (opts.categoryId && l.categoryId !== opts.categoryId) return false;
+
+    if (!q) return true;
+    const catName = l.categoryId ? (catNames[l.categoryId] ?? '').toLowerCase() : '';
+    const tagsStr = (l.tags ?? []).join(' ').toLowerCase();
+    return (
       l.title.toLowerCase().includes(q) ||
+      (l.description ?? '').toLowerCase().includes(q) ||
+      catName.includes(q) ||
+      tagsStr.includes(q) ||
       l.items.some(
         (it) =>
           it.text.toLowerCase().includes(q) ||
-          it.description.toLowerCase().includes(q),
-      ),
-  );
+          it.description.toLowerCase().includes(q) ||
+          it.section.toLowerCase().includes(q),
+      )
+    );
+  });
+
+  const sortBy = opts.sortBy ?? 'updated_desc';
+  return [...filtered].sort((a, b) => {
+    if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+    switch (sortBy) {
+      case 'created_desc':
+        return b.createdAt - a.createdAt;
+      case 'alpha_asc':
+        return a.title.localeCompare(b.title);
+      case 'completion_desc':
+        return getChecklistCompletionPct(b) - getChecklistCompletionPct(a);
+      case 'due_asc': {
+        const da = a.dueDate ?? '9999-99-99';
+        const dbDate = b.dueDate ?? '9999-99-99';
+        return da.localeCompare(dbDate);
+      }
+      case 'priority_desc': {
+        const pa = a.items.reduce((m, it) => Math.min(m, PRIORITY_RANK[it.priority]), 3);
+        const pb = b.items.reduce((m, it) => Math.min(m, PRIORITY_RANK[it.priority]), 3);
+        return pa - pb || b.updatedAt - a.updatedAt;
+      }
+      case 'updated_desc':
+      default:
+        return b.updatedAt - a.updatedAt;
+    }
+  });
+}
+
+export async function searchChecklists(query: string): Promise<ChecklistList[]> {
+  const all = await listChecklists();
+  return filterAndSortChecklistLists(all, { query, filter: 'all' });
 }

@@ -1001,26 +1001,122 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MySpaceSyncWorker(
   appContext: Context,
   workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
 
+  private fun refreshDriveTokenIfNeeded(
+    prefs: android.content.SharedPreferences,
+    currentAccessToken: String,
+    refreshToken: String,
+    clientId: String,
+    expiresAtMs: Long
+  ): String {
+    if (currentAccessToken.isNotEmpty() && System.currentTimeMillis() < expiresAtMs - 60_000L) {
+      return currentAccessToken
+    }
+    if (refreshToken.isEmpty() || clientId.isEmpty()) {
+      return currentAccessToken
+    }
+    val form = "client_id=" + URLEncoder.encode(clientId, "UTF-8") +
+      "&refresh_token=" + URLEncoder.encode(refreshToken, "UTF-8") +
+      "&grant_type=refresh_token"
+    val conn = (URL("https://oauth2.googleapis.com/token").openConnection() as HttpURLConnection).apply {
+      requestMethod = "POST"
+      doOutput = true
+      connectTimeout = 15_000
+      readTimeout = 20_000
+      setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+    }
+    return try {
+      conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+      val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+      if (code !in 200..299) {
+        throw RuntimeException("Google session needs sign-in again")
+      }
+      val json = JSONObject(text)
+      val fresh = json.optString("access_token", "")
+      val expiresIn = json.optLong("expires_in", 3600L)
+      if (fresh.isNotEmpty()) {
+        prefs.edit()
+          .putString("gdrive_token", fresh)
+          .putLong("gdrive_expires_at", System.currentTimeMillis() + expiresIn * 1000L)
+          .apply()
+        fresh
+      } else currentAccessToken
+    } finally {
+      conn.disconnect()
+    }
+  }
+
+  private fun uploadMultipartToDrive(
+    accessToken: String,
+    fileName: String,
+    mimeType: String,
+    payloadBytes: ByteArray
+  ) {
+    val boundary = "myspace_bg_${'$'}{System.currentTimeMillis()}"
+    val meta = JSONObject().apply {
+      put("name", fileName)
+      put("parents", JSONArray().put("appDataFolder"))
+      put("mimeType", mimeType)
+      put("description", "MySpace scheduled encrypted sync")
+    }.toString()
+    val head = ("--" + boundary + "\\r\\nContent-Type: application/json; charset=UTF-8\\r\\n\\r\\n" +
+      meta + "\\r\\n--" + boundary + "\\r\\nContent-Type: " + mimeType + "\\r\\n\\r\\n").toByteArray(Charsets.UTF_8)
+    val tail = ("\\r\\n--" + boundary + "--").toByteArray(Charsets.UTF_8)
+    val conn = (URL("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart").openConnection() as HttpURLConnection).apply {
+      requestMethod = "POST"
+      doOutput = true
+      connectTimeout = 20_000
+      readTimeout = 45_000
+      setRequestProperty("Authorization", "Bearer " + accessToken)
+      setRequestProperty("Content-Type", "multipart/related; boundary=" + boundary)
+      setFixedLengthStreamingMode(head.size + payloadBytes.size + tail.size)
+    }
+    try {
+      conn.outputStream.use { out ->
+        out.write(head)
+        out.write(payloadBytes)
+        out.write(tail)
+      }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        throw RuntimeException("Drive upload status ${'$'}code")
+      }
+    } finally {
+      conn.disconnect()
+    }
+  }
+
   override suspend fun doWork(): Result {
     val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val mode = prefs.getString("sync_mode", "off") ?: "off"
-    if (mode == "off") {
+    if (mode == "off" || mode == "disabled") {
       return Result.success()
     }
-    val endpoint = prefs.getString("sync_endpoint", "")?.trim() ?: ""
-    val gdriveAccessToken = prefs.getString("gdrive_token", "")?.trim() ?: ""
-    val snapshotPath = prefs.getString("latest_snapshot_path", "")?.trim() ?: ""
 
-    if (snapshotPath.isEmpty() || !File(snapshotPath).exists()) {
+    val deltaPath = prefs.getString("latest_delta_path", "")?.trim() ?: ""
+    val snapshotPath = prefs.getString("latest_snapshot_path", "")?.trim() ?: ""
+    val uploadFile = when {
+      deltaPath.isNotEmpty() && File(deltaPath).exists() -> File(deltaPath)
+      snapshotPath.isNotEmpty() && File(snapshotPath).exists() -> File(snapshotPath)
+      else -> null
+    }
+
+    if (uploadFile == null) {
       prefs.edit()
         .putString("status", "idle")
         .putLong("lastAttemptAt", System.currentTimeMillis())
@@ -1029,36 +1125,40 @@ class MySpaceSyncWorker(
       return Result.success()
     }
 
-    val payloadBytes = File(snapshotPath).readBytes()
-    val targetUrl = if (endpoint.isNotEmpty()) endpoint else ""
-    if (targetUrl.isEmpty() && gdriveAccessToken.isEmpty()) {
+    val rawToken = prefs.getString("gdrive_token", "")?.trim() ?: ""
+    val refreshToken = prefs.getString("gdrive_refresh_token", "")?.trim() ?: ""
+    val clientId = prefs.getString("gdrive_client_id", "")?.trim() ?: ""
+    val expiresAtMs = prefs.getLong("gdrive_expires_at", 0L)
+
+    if (rawToken.isEmpty() && refreshToken.isEmpty()) {
       prefs.edit()
-        .putString("status", "needs_setup")
+        .putString("status", "auth_required")
         .putLong("lastAttemptAt", System.currentTimeMillis())
-        .putString("errorMessage", "Use Google Drive Backup in Settings to finish cloud backup.")
+        .putString("errorMessage", "Connect your Google account in Sync & Connected Devices to run scheduled Drive sync.")
         .apply()
       return Result.success()
     }
 
     return try {
-      if (targetUrl.isNotEmpty()) {
-        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-          requestMethod = "PUT"
-          doOutput = true
-          connectTimeout = 15_000
-          readTimeout = 30_000
-          setRequestProperty("Content-Type", "application/zip")
-        }
-        conn.outputStream.use { it.write(payloadBytes) }
-        val code = conn.responseCode
-        conn.disconnect()
-        if (code !in 200..299) {
-          throw RuntimeException("Server status ${'$'}code")
-        }
+      val token = refreshDriveTokenIfNeeded(prefs, rawToken, refreshToken, clientId, expiresAtMs)
+      if (token.isEmpty()) {
+        prefs.edit()
+          .putString("status", "auth_required")
+          .putLong("lastAttemptAt", System.currentTimeMillis())
+          .putString("errorMessage", "Google account session expired. Sign in again inside MySpace.")
+          .apply()
+        return Result.success()
       }
+      val bytes = uploadFile.readBytes()
+      val isDelta = uploadFile.name.endsWith(".json")
+      val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+      val remoteName = if (isDelta) "myspace_sync_delta_${'$'}stamp.json" else "myspace_backup_${'$'}stamp.zip"
+      val mimeType = if (isDelta) "application/json" else "application/zip"
+      uploadMultipartToDrive(token, remoteName, mimeType, bytes)
+
       val now = System.currentTimeMillis()
       prefs.edit()
-        .putString("status", "success")
+        .putString("status", "succeeded")
         .putLong("lastSuccessAt", now)
         .putLong("lastAttemptAt", now)
         .putString("failedItemsJson", "[]")
@@ -1066,12 +1166,12 @@ class MySpaceSyncWorker(
         .apply()
       Result.success()
     } catch (_: Exception) {
-      val failed = JSONArray().put("Backup Archive")
+      val failed = JSONArray().put("Google Drive sync batch")
       prefs.edit()
         .putString("status", "failed")
         .putLong("lastAttemptAt", System.currentTimeMillis())
         .putString("failedItemsJson", failed.toString())
-        .putString("errorMessage", "Your backup couldn't be completed. Your saved data is still available on this device.")
+        .putString("errorMessage", "Background sync couldn't finish yet. Local notes remain safe and will retry automatically.")
         .apply()
       Result.retry()
     }
@@ -1089,9 +1189,11 @@ function generateSyncModuleKt() {
   return `package com.vellum.app.sync
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.facebook.react.bridge.Arguments
@@ -1124,20 +1226,30 @@ class MySpaceSyncModule(private val reactContext: ReactApplicationContext) :
         .apply()
 
       val wm = WorkManager.getInstance(reactContext)
-      if (mode != "daily" && mode != "weekly") {
+      val intervalMinutes: Long? = when (mode) {
+        "15m", "every_15m" -> 15L
+        "1h", "hourly" -> 60L
+        "6h", "every_6h" -> 6L * 60L
+        "12h", "every_12h" -> 12L * 60L
+        "daily" -> 24L * 60L
+        "weekly" -> 7L * 24L * 60L
+        else -> null
+      }
+
+      if (intervalMinutes == null) {
         wm.cancelUniqueWork(MySpaceSyncWorker.UNIQUE_WORK_NAME)
         promise.resolve(true)
         return
       }
 
-      val intervalHours = if (mode == "weekly") 24L * 7L else 24L
       val constraints = Constraints.Builder()
         .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
         .setRequiresCharging(chargingOnly)
         .build()
 
-      val work = PeriodicWorkRequestBuilder<MySpaceSyncWorker>(intervalHours, TimeUnit.HOURS)
+      val work = PeriodicWorkRequestBuilder<MySpaceSyncWorker>(intervalMinutes, TimeUnit.MINUTES)
         .setConstraints(constraints)
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10L, TimeUnit.MINUTES)
         .build()
 
       wm.enqueueUniquePeriodicWork(
@@ -1148,6 +1260,57 @@ class MySpaceSyncModule(private val reactContext: ReactApplicationContext) :
       promise.resolve(true)
     } catch (e: Exception) {
       promise.reject("SYNC_SCHED_ERR", "Unable to update backup schedule", e)
+    }
+  }
+
+  @ReactMethod
+  fun setDriveCredentials(
+    clientId: String,
+    accessToken: String,
+    refreshToken: String,
+    expiresAtMs: Double,
+    promise: Promise
+  ) {
+    try {
+      val prefs = reactContext.getSharedPreferences(MySpaceSyncWorker.PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.edit()
+        .putString("gdrive_client_id", clientId.trim())
+        .putString("gdrive_token", accessToken.trim())
+        .putString("gdrive_refresh_token", refreshToken.trim())
+        .putLong("gdrive_expires_at", expiresAtMs.toLong())
+        .apply()
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("DRIVE_CREDS_ERR", "Unable to update Drive background session", e)
+    }
+  }
+
+  @ReactMethod
+  fun clearDriveCredentials(promise: Promise) {
+    try {
+      val prefs = reactContext.getSharedPreferences(MySpaceSyncWorker.PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.edit()
+        .remove("gdrive_client_id")
+        .remove("gdrive_token")
+        .remove("gdrive_refresh_token")
+        .remove("gdrive_expires_at")
+        .apply()
+      promise.resolve(true)
+    } catch (_: Exception) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  fun triggerOneTimeSync(promise: Promise) {
+    try {
+      val req = OneTimeWorkRequestBuilder<MySpaceSyncWorker>()
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5L, TimeUnit.MINUTES)
+        .build()
+      WorkManager.getInstance(reactContext).enqueue(req)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("SYNC_TRIGGER_ERR", "Unable to start background sync", e)
     }
   }
 
@@ -1168,7 +1331,10 @@ class MySpaceSyncModule(private val reactContext: ReactApplicationContext) :
         putLong("lastAttemptAt", System.currentTimeMillis())
         putString("failedItemsJson", failedItemsJson)
         putString("errorMessage", errorMessage)
-        if (snapshotPath.isNotEmpty()) putString("latest_snapshot_path", snapshotPath)
+        if (snapshotPath.isNotEmpty()) {
+          if (snapshotPath.endsWith(".json")) putString("latest_delta_path", snapshotPath)
+          else putString("latest_snapshot_path", snapshotPath)
+        }
       }.apply()
       promise.resolve(true)
     } catch (e: Exception) {
@@ -1372,6 +1538,340 @@ class MySpaceDriveSafModule(private val reactContext: ReactApplicationContext) :
 `;
 }
 
+function generateSpeechModuleKt() {
+  return `package com.vellum.app.speech
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.core.content.ContextCompat
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
+
+class MySpaceSpeechModule(private val reactContext: ReactApplicationContext) :
+  ReactContextBaseJavaModule(reactContext) {
+
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var recognizer: SpeechRecognizer? = null
+  private var activeLang: String = "en-IN"
+  private var lastRmsEmitMs: Long = 0L
+
+  override fun getName(): String = "MySpaceSpeech"
+
+  override fun invalidate() {
+    mainHandler.post {
+      try { recognizer?.destroy() } catch (_: Throwable) {}
+      recognizer = null
+    }
+    super.invalidate()
+  }
+
+  private fun emit(eventName: String, params: com.facebook.react.bridge.WritableMap) {
+    try {
+      if (reactContext.hasActiveReactInstance()) {
+        reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit(eventName, params)
+      }
+    } catch (_: Throwable) {}
+  }
+
+  @ReactMethod fun addListener(eventName: String) {}
+  @ReactMethod fun removeListeners(count: Int) {}
+
+  @ReactMethod
+  fun isAvailable(promise: Promise) {
+    mainHandler.post {
+      try {
+        val available = SpeechRecognizer.isRecognitionAvailable(reactContext)
+        val onDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          SpeechRecognizer.isOnDeviceRecognitionAvailable(reactContext)
+        } else false
+        promise.resolve(Arguments.createMap().apply {
+          putBoolean("available", available)
+          putBoolean("onDeviceAvailable", onDevice)
+        })
+      } catch (_: Throwable) {
+        promise.resolve(Arguments.createMap().apply {
+          putBoolean("available", false)
+          putBoolean("onDeviceAvailable", false)
+        })
+      }
+    }
+  }
+
+  @ReactMethod
+  fun startListening(languageTag: String, preferOffline: Boolean, promise: Promise) {
+    val hasMic = ContextCompat.checkSelfPermission(reactContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    if (!hasMic) {
+      promise.reject("MIC_PERMISSION", "Microphone permission is required for voice typing.")
+      return
+    }
+    activeLang = languageTag.ifBlank { "en-IN" }
+    mainHandler.post {
+      try {
+        try { recognizer?.destroy() } catch (_: Throwable) {}
+        val sr = if (preferOffline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+          SpeechRecognizer.isOnDeviceRecognitionAvailable(reactContext)
+        ) {
+          SpeechRecognizer.createOnDeviceSpeechRecognizer(reactContext)
+        } else {
+          SpeechRecognizer.createSpeechRecognizer(reactContext)
+        }
+        sr.setRecognitionListener(object : RecognitionListener {
+          override fun onReadyForSpeech(params: Bundle?) {
+            emit("MySpaceSpeechState", Arguments.createMap().apply { putString("state", "listening") })
+          }
+          override fun onBeginningOfSpeech() {}
+          override fun onRmsChanged(rmsdB: Float) {
+            val now = System.currentTimeMillis()
+            if (now - lastRmsEmitMs < 85L) return
+            lastRmsEmitMs = now
+            val norm = ((rmsdB + 2f) / 12f).coerceIn(0.12f, 1.0f)
+            emit("MySpaceSpeechRms", Arguments.createMap().apply {
+              putDouble("rmsdB", rmsdB.toDouble())
+              putDouble("normalized", norm.toDouble())
+            })
+          }
+          override fun onBufferReceived(buffer: ByteArray?) {}
+          override fun onEndOfSpeech() {
+            emit("MySpaceSpeechState", Arguments.createMap().apply { putString("state", "processing") })
+          }
+          override fun onError(error: Int) {
+            val friendly = when (error) {
+              SpeechRecognizer.ERROR_AUDIO -> "Microphone audio could not be captured."
+              SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Please enable microphone access to use voice typing."
+              SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                "Voice service could not connect right now."
+              SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch any words. Tap mic to speak again."
+              SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice service is busy. Please try again."
+              SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap mic to try again."
+              12, 13 -> "Offline language pack isn't ready yet on this device."
+              else -> "Voice typing paused. Please try again."
+            }
+            emit("MySpaceSpeechState", Arguments.createMap().apply {
+              putString("state", "error")
+              putInt("errorCode", error)
+              putString("message", friendly)
+            })
+          }
+          override fun onResults(results: Bundle?) {
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+            val arr = Arguments.createArray()
+            matches.forEach { arr.pushString(it) }
+            emit("MySpaceSpeechResult", Arguments.createMap().apply {
+              putArray("results", arr)
+              putBoolean("isFinal", true)
+              putString("languageTag", activeLang)
+            })
+            emit("MySpaceSpeechState", Arguments.createMap().apply { putString("state", "stopped") })
+          }
+          override fun onPartialResults(partialResults: Bundle?) {
+            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+            val arr = Arguments.createArray()
+            matches.forEach { arr.pushString(it) }
+            emit("MySpaceSpeechResult", Arguments.createMap().apply {
+              putArray("results", arr)
+              putBoolean("isFinal", false)
+              putString("languageTag", activeLang)
+            })
+          }
+          override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+          putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLang)
+          putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+          if (preferOffline) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        recognizer = sr
+        sr.startListening(intent)
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("SPEECH_START_ERR", "Unable to start voice typing on this device.", e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun stopListening(promise: Promise) {
+    mainHandler.post {
+      try {
+        recognizer?.stopListening()
+        emit("MySpaceSpeechState", Arguments.createMap().apply { putString("state", "stopped") })
+        promise.resolve(true)
+      } catch (_: Throwable) { promise.resolve(false) }
+    }
+  }
+
+  @ReactMethod
+  fun cancelListening(promise: Promise) {
+    mainHandler.post {
+      try {
+        recognizer?.cancel()
+        emit("MySpaceSpeechState", Arguments.createMap().apply { putString("state", "stopped") })
+        promise.resolve(true)
+      } catch (_: Throwable) { promise.resolve(false) }
+    }
+  }
+}
+`;
+}
+
+function generateWifiSyncModuleKt() {
+  return `package com.vellum.app.sync
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+
+/**
+ * Discovers MySpace Desktop peers broadcasting "myspace-lan-v2" UDP beacons on port 48929
+ * and resolves the local device's Wi-Fi IPv4 address for direct encrypted LAN sync.
+ */
+class MySpaceWifiSyncModule(reactContext: ReactApplicationContext) :
+  ReactContextBaseJavaModule(reactContext) {
+
+  override fun getName(): String = "MySpaceWifiSync"
+
+  @ReactMethod
+  fun getLocalIpv4Address(promise: Promise) {
+    Thread {
+      try {
+        var fallback: String? = null
+        val interfaces = NetworkInterface.getNetworkInterfaces()
+        while (interfaces != null && interfaces.hasMoreElements()) {
+          val nif = interfaces.nextElement()
+          if (!nif.isUp || nif.isLoopback) continue
+          val addrs = nif.inetAddresses
+          while (addrs.hasMoreElements()) {
+            val addr = addrs.nextElement()
+            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+              val host = addr.hostAddress ?: continue
+              if (nif.name.startsWith("wlan") || host.startsWith("192.168.") || host.startsWith("10.")) {
+                promise.resolve(host)
+                return@Thread
+              }
+              if (fallback == null) fallback = host
+            }
+          }
+        }
+        promise.resolve(fallback ?: "127.0.0.1")
+      } catch (_: Throwable) {
+        promise.resolve("127.0.0.1")
+      }
+    }.start()
+  }
+
+  @ReactMethod
+  fun discoverLanPeers(timeoutMs: Int, promise: Promise) {
+    Thread {
+      val clampedTimeout = timeoutMs.coerceIn(400, 8000).toLong()
+      val wifiManager = reactApplicationContext.applicationContext
+        .getSystemService(Context.WIFI_SERVICE) as? WifiManager
+      val multicastLock = try {
+        wifiManager?.createMulticastLock("MySpaceLanDiscovery")?.apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+      } catch (_: Throwable) {
+        null
+      }
+
+      var socket: DatagramSocket? = null
+      val peers = linkedMapOf<String, JSONObject>()
+
+      try {
+        socket = DatagramSocket(null).apply {
+          reuseAddress = true
+          broadcast = true
+          soTimeout = 350
+          bind(InetSocketAddress(48929))
+        }
+
+        // Send an active probe so desktops respond immediately instead of waiting for periodic beacon
+        try {
+          val probeBytes = JSONObject().apply {
+            put("service", "myspace-lan-probe")
+          }.toString().toByteArray(Charsets.UTF_8)
+          val broadcastAddr = InetAddress.getByName("255.255.255.255")
+          socket.send(DatagramPacket(probeBytes, probeBytes.size, broadcastAddr, 48929))
+        } catch (_: Throwable) {
+          // Passive beacon listening continues even if broadcast send is restricted
+        }
+
+        val deadline = System.currentTimeMillis() + clampedTimeout
+        val buffer = ByteArray(4096)
+        while (System.currentTimeMillis() < deadline) {
+          val packet = DatagramPacket(buffer, buffer.size)
+          try {
+            socket.receive(packet)
+            val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
+            val json = JSONObject(raw)
+            if (json.optString("service") == "myspace-lan-v2" && json.optInt("port", 0) > 0) {
+              val deviceId = json.optString("deviceId", "")
+              if (deviceId.isNotEmpty()) {
+                val peerHost = packet.address?.hostAddress?.takeIf { it.isNotEmpty() }
+                  ?: json.optString("host", "")
+                val entry = JSONObject().apply {
+                  put("deviceId", deviceId)
+                  put("deviceName", json.optString("deviceName", "MySpace Desktop"))
+                  put("platform", json.optString("platform", "desktop"))
+                  put("host", peerHost)
+                  put("port", json.optInt("port", 0))
+                }
+                peers[deviceId] = entry
+              }
+            }
+          } catch (_: SocketTimeoutException) {
+            // Continue polling until deadline
+          } catch (_: Throwable) {
+            // Ignore malformed packets
+          }
+        }
+      } catch (_: Throwable) {
+        // Port unavailable or network restricted; return whatever peers were discovered cleanly
+      } finally {
+        try { socket?.close() } catch (_: Throwable) {}
+        try {
+          if (multicastLock?.isHeld == true) {
+            multicastLock.release()
+          }
+        } catch (_: Throwable) {}
+      }
+
+      val result = JSONArray()
+      peers.values.forEach { result.put(it) }
+      promise.resolve(result.toString())
+    }.start()
+  }
+}
+`;
+}
+
 function generateNativePackageKt() {
   return `package com.vellum.app
 
@@ -1382,8 +1882,10 @@ import com.facebook.react.uimanager.ViewManager
 import com.vellum.app.autofill.MySpaceAutofillModule
 import com.vellum.app.security.MySpaceBiometricDeviceModule
 import com.vellum.app.security.MySpaceCryptoModule
+import com.vellum.app.speech.MySpaceSpeechModule
 import com.vellum.app.sync.MySpaceDriveSafModule
 import com.vellum.app.sync.MySpaceSyncModule
+import com.vellum.app.sync.MySpaceWifiSyncModule
 
 class MySpaceNativePackage : ReactPackage {
   @Suppress("OVERRIDE_DEPRECATION")
@@ -1392,7 +1894,9 @@ class MySpaceNativePackage : ReactPackage {
     MySpaceBiometricDeviceModule(reactContext),
     MySpaceAutofillModule(reactContext),
     MySpaceSyncModule(reactContext),
-    MySpaceDriveSafModule(reactContext)
+    MySpaceDriveSafModule(reactContext),
+    MySpaceWifiSyncModule(reactContext),
+    MySpaceSpeechModule(reactContext)
   )
 
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
@@ -1412,5 +1916,7 @@ module.exports = {
   generateSyncWorkerKt,
   generateSyncModuleKt,
   generateDriveSafModuleKt,
+  generateWifiSyncModuleKt,
+  generateSpeechModuleKt,
   generateNativePackageKt,
 };

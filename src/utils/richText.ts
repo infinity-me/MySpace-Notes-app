@@ -103,18 +103,20 @@ export function computeWordCount(doc: RichDocument): number {
   return total;
 }
 
-export const DOUBLE_TAP_WINDOW_MS = 350;
-
 export function shouldStartNoteReadOnly(noteId?: string | null): boolean {
   return Boolean(noteId && noteId.trim().length > 0);
 }
 
-export function isDoubleTapHit(
-  lastTapMs: number,
-  nowMs: number,
-  thresholdMs: number = DOUBLE_TAP_WINDOW_MS,
-): boolean {
-  return lastTapMs > 0 && nowMs - lastTapMs >= 0 && nowMs - lastTapMs <= thresholdMs;
+export function resolveNoteInitialEditMode(params: {
+  noteId?: string | null;
+  noteOpenMode?: 'read' | 'edit' | 'remember';
+  lastNoteWasEditing?: boolean;
+}): boolean {
+  if (!params.noteId || !params.noteId.trim()) return true; // New blank note always opens ready to type
+  const mode = params.noteOpenMode ?? 'read';
+  if (mode === 'edit') return true;
+  if (mode === 'remember') return Boolean(params.lastNoteWasEditing);
+  return false;
 }
 
 export function computeExcerpt(doc: RichDocument, maxLength = 220): string {

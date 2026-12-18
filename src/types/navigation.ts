@@ -10,12 +10,14 @@ export type RootStackParamList = {
     categoryId?: string | null;
     openAudioRecorder?: boolean;
     openAttachmentPicker?: boolean;
+    openVoiceTyping?: boolean;
   };
   Search: {
     initialQuery?: string;
   };
   Checklists: {
     listId?: string;
+    createNew?: boolean;
   };
   StickyNotes: undefined;
   JournalMemories: {
@@ -29,6 +31,20 @@ export type RootStackParamList = {
     birthdayId?: string;
     openComposer?: boolean;
   } | undefined;
+  Links: {
+    openComposer?: boolean;
+    linkId?: string;
+  } | undefined;
+  AudioNotes: {
+    startRecording?: boolean;
+    audioId?: string;
+  } | undefined;
+  Studio: undefined;
+  SyncCentre: undefined;
+  SettingsCategory: {
+    categoryKey: string;
+    title: string;
+  };
   NotesFilterView: {
     title: string;
     smartView?: SmartViewKey;

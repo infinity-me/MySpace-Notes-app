@@ -19,6 +19,8 @@ const {
   generateSyncWorkerKt,
   generateSyncModuleKt,
   generateDriveSafModuleKt,
+  generateWifiSyncModuleKt,
+  generateSpeechModuleKt,
   generateNativePackageKt,
 } = require('./nativeModulesTemplates');
 
@@ -158,9 +160,77 @@ const WIDGET_SPECS = [
     minResizeHeight: '110dp',
     targetCellWidth: 2,
     targetCellHeight: 2,
-    deepLink: 'myspace://journal',
+    deepLink: 'myspace://note?initialKind=memory',
     kindKey: 'quick_memory',
     defaultBody: 'Capture a photo, place or moment from today',
+  },
+  {
+    name: 'RecentNotesWidgetProvider',
+    layout: 'widget_recent_notes',
+    previewLayout: 'widget_preview_recent_notes',
+    previewDrawable: 'widget_preview_recent_notes',
+    info: 'widget_recent_notes_info',
+    label: 'MySpace · Recent Notes',
+    minWidth: '180dp',
+    minHeight: '110dp',
+    minResizeWidth: '140dp',
+    minResizeHeight: '100dp',
+    targetCellWidth: 3,
+    targetCellHeight: 2,
+    deepLink: 'myspace://notes',
+    kindKey: 'recent_notes',
+    defaultBody: 'Your latest unlocked notes at a glance',
+  },
+  {
+    name: 'MinimalQuickActionsWidgetProvider',
+    layout: 'widget_minimal_actions',
+    previewLayout: 'widget_preview_minimal_actions',
+    previewDrawable: 'widget_preview_minimal_actions',
+    info: 'widget_minimal_actions_info',
+    label: 'MySpace · Minimal Actions',
+    minWidth: '180dp',
+    minHeight: '56dp',
+    minResizeWidth: '140dp',
+    minResizeHeight: '48dp',
+    targetCellWidth: 4,
+    targetCellHeight: 1,
+    deepLink: 'myspace://note?initialKind=note',
+    kindKey: 'minimal_actions',
+    defaultBody: 'Note · Audio · Voice · Link',
+  },
+  {
+    name: 'AudioCaptureWidgetProvider',
+    layout: 'widget_audio_capture',
+    previewLayout: 'widget_preview_audio_capture',
+    previewDrawable: 'widget_preview_audio_capture',
+    info: 'widget_audio_capture_info',
+    label: 'MySpace · Audio Capture',
+    minWidth: '110dp',
+    minHeight: '110dp',
+    minResizeWidth: '110dp',
+    minResizeHeight: '110dp',
+    targetCellWidth: 2,
+    targetCellHeight: 2,
+    deepLink: 'myspace://audio?startRecording=1',
+    kindKey: 'audio_capture',
+    defaultBody: 'Tap to record an offline voice memo immediately',
+  },
+  {
+    name: 'SavedLinksWidgetProvider',
+    layout: 'widget_saved_links',
+    previewLayout: 'widget_preview_saved_links',
+    previewDrawable: 'widget_preview_saved_links',
+    info: 'widget_saved_links_info',
+    label: 'MySpace · Saved Links',
+    minWidth: '180dp',
+    minHeight: '110dp',
+    minResizeWidth: '140dp',
+    minResizeHeight: '100dp',
+    targetCellWidth: 3,
+    targetCellHeight: 2,
+    deepLink: 'myspace://links',
+    kindKey: 'saved_links',
+    defaultBody: 'Your bookmarked links & articles offline',
   },
 ];
 
@@ -197,6 +267,18 @@ class VellumWidgetBridgeModule(private val reactContext: ReactApplicationContext
   }
 
   @ReactMethod
+  fun consumePendingChecklistToggles(promise: Promise) {
+    try {
+      val prefs = reactContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+      val raw = prefs.getString(PENDING_CHK_TOGGLES_KEY, "[]") ?: "[]"
+      prefs.edit().remove(PENDING_CHK_TOGGLES_KEY).apply()
+      promise.resolve(raw)
+    } catch (e: Exception) {
+      promise.resolve("[]")
+    }
+  }
+
+  @ReactMethod
   fun refreshAllWidgets(promise: Promise) {
     try {
       val manager = AppWidgetManager.getInstance(reactContext)
@@ -208,7 +290,11 @@ class VellumWidgetBridgeModule(private val reactContext: ReactApplicationContext
         ChecklistWidgetProvider::class.java,
         CalendarMonthWidgetProvider::class.java,
         CalendarEventsWidgetProvider::class.java,
-        QuickMemoryWidgetProvider::class.java
+        QuickMemoryWidgetProvider::class.java,
+        RecentNotesWidgetProvider::class.java,
+        MinimalQuickActionsWidgetProvider::class.java,
+        AudioCaptureWidgetProvider::class.java,
+        SavedLinksWidgetProvider::class.java
       )
       for (cls in providers) {
         val ids = manager.getAppWidgetIds(ComponentName(reactContext, cls))
@@ -229,6 +315,7 @@ class VellumWidgetBridgeModule(private val reactContext: ReactApplicationContext
   companion object {
     const val WIDGET_PREFS = "vellum_widget_store"
     const val WIDGET_SNAPSHOT_KEY = "snapshot_json"
+    const val PENDING_CHK_TOGGLES_KEY = "pending_chk_toggles"
   }
 }
 `;
@@ -262,14 +349,28 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.view.View
 import android.widget.RemoteViews
 import com.vellum.app.R
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 object VellumWidgetRenderer {
+
+  private fun deepLinkIntent(context: Context, uriStr: String, reqCode: Int): PendingIntent {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    return PendingIntent.getActivity(
+      context,
+      reqCode,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+  }
 
   fun render(
     context: Context,
@@ -291,12 +392,15 @@ object VellumWidgetRenderer {
     var textColor = "#262019"
     var accentColor = "#B57424"
     var customBgSet = false
+    var showPreview = true
+    var visibleShortcuts: Set<String>? = null
+    var rootObj: JSONObject? = null
 
     if (raw != null) {
       try {
         val root = JSONObject(raw)
+        rootObj = root
         val configs = root.optJSONArray("configs")
-        var showPreview = true
         if (configs != null) {
           for (i in 0 until configs.length()) {
             val c = configs.getJSONObject(i)
@@ -306,7 +410,15 @@ object VellumWidgetRenderer {
                 bgColor = userBg
                 customBgSet = true
               }
+              val userAccent = c.optString("accentColor", accentColor)
+              if (userAccent.isNotEmpty()) accentColor = userAccent
               showPreview = c.optBoolean("showPreview", true)
+              val visArr = c.optJSONArray("visibleShortcuts")
+              if (visArr != null && visArr.length() > 0) {
+                val set = mutableSetOf<String>()
+                for (k in 0 until visArr.length()) set.add(visArr.optString(k))
+                visibleShortcuts = set
+              }
               val theme = c.optString("theme", "light")
               if (theme == "dark" || bgColor.equals("#1B1D27", true)) {
                 textColor = "#F3F4FA"
@@ -314,93 +426,6 @@ object VellumWidgetRenderer {
               }
               break
             }
-          }
-        }
-
-        when (kindKey) {
-          "quick_add" -> {
-            title = "MySpace · Quick Capture"
-            body = "Note · Journal · Memory · Checklist"
-          }
-          "pinned_note" -> {
-            title = "MySpace · Pinned Note"
-            val pn = root.optJSONObject("pinnedNote")
-            if (pn != null) {
-              val isProt = pn.optBoolean("isProtected", false)
-              title = pn.optString("title", "Pinned Note")
-              body = if (isProt) "Locked — tap to unlock in MySpace"
-                     else if (showPreview) pn.optString("excerpt", defaultBody)
-                     else "Preview hidden for privacy"
-            }
-          }
-          "daily_journal" -> {
-            title = "MySpace · Daily Journal"
-            body = if (showPreview) root.optString("dailyJournalPrompt", defaultBody) else "Tap to reflect privately"
-          }
-          "sticky_notes" -> {
-            val st = root.optJSONObject("stickyNote")
-            if (st != null) {
-              title = st.optString("title", "Sticky Note")
-              body = if (showPreview) st.optString("content", defaultBody) else "Sticky preview hidden"
-              bgColor = st.optString("colorHex", "#FFF3B0")
-              textColor = "#26231C"
-            }
-          }
-          "checklist" -> {
-            val chk = root.optJSONObject("checklist")
-            if (chk != null) {
-              title = "${'$'}{chk.optString("title", "Checklist")} (${'$'}{chk.optInt("done", 0)}/${'$'}{chk.optInt("total", 0)})"
-              if (showPreview) {
-                val arr = chk.optJSONArray("items")
-                if (arr != null && arr.length() > 0) {
-                  val sb = StringBuilder()
-                  for (j in 0 until minOf(3, arr.length())) {
-                    val item = arr.getJSONObject(j)
-                    sb.append(if (item.optBoolean("done")) "☑ " else "☐ ")
-                    sb.append(item.optString("text"))
-                    if (j < minOf(3, arr.length()) - 1) sb.append("\\n")
-                  }
-                  body = sb.toString()
-                }
-              } else {
-                body = "Checklist preview hidden"
-              }
-            }
-          }
-          "calendar" -> {
-            val todayFormatted = SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date())
-            title = "MySpace · ${'$'}todayFormatted"
-            val evs = root.optJSONArray("upcomingEvents")
-            if (evs != null && evs.length() > 0) {
-              val sb = StringBuilder()
-              for (j in 0 until minOf(3, evs.length())) {
-                val ev = evs.getJSONObject(j)
-                sb.append("• ").append(ev.optString("dateISO")).append(" ").append(ev.optString("title"))
-                if (j < minOf(3, evs.length()) - 1) sb.append("\\n")
-              }
-              body = sb.toString()
-            } else {
-              body = "No events scheduled · Tap to open Calendar"
-            }
-          }
-          "calendar_events" -> {
-            title = "MySpace · Upcoming Events"
-            val evs = root.optJSONArray("upcomingEvents")
-            if (evs != null && evs.length() > 0) {
-              val sb = StringBuilder()
-              for (j in 0 until minOf(3, evs.length())) {
-                val ev = evs.getJSONObject(j)
-                sb.append("• ").append(ev.optString("dateISO")).append(" ").append(ev.optString("title"))
-                if (j < minOf(3, evs.length()) - 1) sb.append("\\n")
-              }
-              body = sb.toString()
-            } else {
-              body = "Clear schedule ahead · Tap to plan"
-            }
-          }
-          "quick_memory" -> {
-            title = "MySpace · Quick Memory"
-            body = "Tap to preserve a photo, place or moment"
           }
         }
       } catch (_: Exception) {
@@ -415,24 +440,203 @@ object VellumWidgetRenderer {
       } else {
         views.setInt(R.id.widget_container, "setBackgroundResource", R.drawable.widget_bg_skeuo)
       }
+    } catch (_: Exception) {
+    }
+
+    if (kindKey == "quick_add") {
+      try { views.setTextColor(R.id.widget_title, Color.parseColor(accentColor)) } catch (_: Exception) {}
+      val shortcuts = listOf(
+        Triple("note", R.id.btn_quick_note, "myspace://note?initialKind=note"),
+        Triple("journal", R.id.btn_quick_journal, "myspace://note?initialKind=journal"),
+        Triple("memory", R.id.btn_quick_memory, "myspace://note?initialKind=memory"),
+        Triple("checklist", R.id.btn_quick_checklist, "myspace://checklists?createNew=1"),
+        Triple("audio", R.id.btn_quick_audio, "myspace://audio?startRecording=1"),
+        Triple("voice", R.id.btn_quick_voice, "myspace://note?initialKind=note&openVoiceTyping=1"),
+        Triple("link", R.id.btn_quick_link, "myspace://links?openComposer=1")
+      )
+      shortcuts.forEachIndexed { idx, (key, viewId, link) ->
+        val show = visibleShortcuts == null || visibleShortcuts.contains(key)
+        views.setViewVisibility(viewId, if (show) View.VISIBLE else View.GONE)
+        views.setOnClickPendingIntent(viewId, deepLinkIntent(context, link, appWidgetId * 20 + idx + 1))
+      }
+      views.setOnClickPendingIntent(R.id.widget_container, deepLinkIntent(context, "myspace://home", appWidgetId * 20))
+      appWidgetManager.updateAppWidget(appWidgetId, views)
+      return
+    }
+
+    if (kindKey == "minimal_actions") {
+      val pairs = listOf(
+        Triple(R.id.btn_min_note, "myspace://note?initialKind=note", 1),
+        Triple(R.id.btn_min_audio, "myspace://audio?startRecording=1", 2),
+        Triple(R.id.btn_min_voice, "myspace://note?initialKind=note&openVoiceTyping=1", 3),
+        Triple(R.id.btn_min_link, "myspace://links?openComposer=1", 4)
+      )
+      for ((vid, uri, code) in pairs) {
+        views.setOnClickPendingIntent(vid, deepLinkIntent(context, uri, appWidgetId * 10 + code))
+      }
+      appWidgetManager.updateAppWidget(appWidgetId, views)
+      return
+    }
+
+    if (kindKey == "checklist") {
+      val chk = rootObj?.optJSONObject("checklist")
+      val listId = chk?.optString("id", "") ?: ""
+      val listTitle = chk?.optString("title", "Checklist") ?: "Checklist"
+      val doneCount = chk?.optInt("done", 0) ?: 0
+      val totalCount = chk?.optInt("total", 0) ?: 0
+      views.setTextViewText(R.id.widget_title, if (chk != null) "${'$'}listTitle (${'$'}doneCount/${'$'}totalCount)" else "MySpace · Checklist")
+      try { views.setTextColor(R.id.widget_title, Color.parseColor(accentColor)) } catch (_: Exception) {}
+      val openLink = if (listId.isNotEmpty()) "myspace://checklists/${'$'}listId" else "myspace://checklists"
+      views.setOnClickPendingIntent(R.id.widget_title, deepLinkIntent(context, openLink, appWidgetId * 10))
+      views.setOnClickPendingIntent(R.id.chk_add_btn, deepLinkIntent(context, "myspace://checklists?createNew=1", appWidgetId * 10 + 9))
+
+      val rowIds = listOf(R.id.chk_row_0, R.id.chk_row_1, R.id.chk_row_2, R.id.chk_row_3)
+      val arr = if (showPreview) chk?.optJSONArray("items") else null
+      for (j in rowIds.indices) {
+        val rowId = rowIds[j]
+        if (arr != null && j < arr.length()) {
+          val item = arr.getJSONObject(j)
+          val itemId = item.optString("id", "")
+          val done = item.optBoolean("done", false)
+          val label = (if (done) "☑ " else "☐ ") + item.optString("text", "")
+          views.setViewVisibility(rowId, View.VISIBLE)
+          views.setTextViewText(rowId, label)
+          try { views.setTextColor(rowId, Color.parseColor(textColor)) } catch (_: Exception) {}
+          val toggleIntent = Intent(context, ChecklistWidgetProvider::class.java).apply {
+            action = ChecklistWidgetProvider.ACTION_TOGGLE_ITEM
+            putExtra("list_id", listId)
+            putExtra("item_id", itemId)
+          }
+          val bcastPi = PendingIntent.getBroadcast(
+            context,
+            appWidgetId * 10 + j + 1,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+          )
+          views.setOnClickPendingIntent(rowId, bcastPi)
+        } else {
+          if (j == 0 && (arr == null || arr.length() == 0)) {
+            views.setViewVisibility(rowId, View.VISIBLE)
+            views.setTextViewText(rowId, if (!showPreview) "Checklist preview hidden" else "Tap + to add tasks")
+            try { views.setTextColor(rowId, Color.parseColor(textColor)) } catch (_: Exception) {}
+            views.setOnClickPendingIntent(rowId, deepLinkIntent(context, openLink, appWidgetId * 10 + 1))
+          } else {
+            views.setViewVisibility(rowId, View.GONE)
+          }
+        }
+      }
+      appWidgetManager.updateAppWidget(appWidgetId, views)
+      return
+    }
+
+    var resolvedDeepLink = deepLink
+    if (rootObj != null) {
+      when (kindKey) {
+        "pinned_note" -> {
+          title = "MySpace · Pinned Note"
+          val pn = rootObj.optJSONObject("pinnedNote")
+          if (pn != null) {
+            val isProt = pn.optBoolean("isProtected", false)
+            title = pn.optString("title", "Pinned Note")
+            body = if (isProt) "Locked — verify inside MySpace to view"
+                   else if (showPreview) pn.optString("excerpt", defaultBody)
+                   else "Preview hidden for privacy"
+            val nid = pn.optString("id", "")
+            if (!isProt && nid.isNotEmpty()) resolvedDeepLink = "myspace://note/${'$'}nid"
+          }
+        }
+        "recent_notes" -> {
+          title = "MySpace · Recent Notes"
+          val arr = rootObj.optJSONArray("recentNotes")
+          if (arr != null && arr.length() > 0 && showPreview) {
+            val sb = StringBuilder()
+            for (j in 0 until minOf(4, arr.length())) {
+              val n = arr.getJSONObject(j)
+              sb.append("• ").append(n.optString("title", "Untitled"))
+              if (j < minOf(4, arr.length()) - 1) sb.append("\\n")
+            }
+            body = sb.toString()
+          } else {
+            body = if (!showPreview) "Preview hidden" else "No unlocked notes yet"
+          }
+        }
+        "saved_links" -> {
+          title = "MySpace · Saved Links"
+          val arr = rootObj.optJSONArray("savedLinks")
+          if (arr != null && arr.length() > 0 && showPreview) {
+            val sb = StringBuilder()
+            for (j in 0 until minOf(4, arr.length())) {
+              val l = arr.getJSONObject(j)
+              sb.append("• ").append(l.optString("title", l.optString("domain")))
+              if (j < minOf(4, arr.length()) - 1) sb.append("\\n")
+            }
+            body = sb.toString()
+          } else {
+            body = if (!showPreview) "Preview hidden" else "Tap to save an article, video or link"
+          }
+        }
+        "daily_journal" -> {
+          title = "MySpace · Daily Journal"
+          body = if (showPreview) rootObj.optString("dailyJournalPrompt", defaultBody) else "Tap to write today’s journal"
+        }
+        "sticky_notes" -> {
+          val st = rootObj.optJSONObject("stickyNote")
+          if (st != null) {
+            title = st.optString("title", "Sticky Note")
+            body = if (showPreview) st.optString("content", defaultBody) else "Sticky preview hidden"
+            textColor = "#26231C"
+          }
+        }
+        "calendar" -> {
+          val todayFormatted = SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date())
+          title = "MySpace · ${'$'}todayFormatted"
+          val evs = rootObj.optJSONArray("upcomingEvents")
+          if (evs != null && evs.length() > 0) {
+            val sb = StringBuilder()
+            for (j in 0 until minOf(3, evs.length())) {
+              val ev = evs.getJSONObject(j)
+              sb.append("• ").append(ev.optString("dateISO")).append(" ").append(ev.optString("title"))
+              if (j < minOf(3, evs.length()) - 1) sb.append("\\n")
+            }
+            body = sb.toString()
+          } else {
+            body = "No events scheduled · Tap to open Calendar"
+          }
+        }
+        "calendar_events" -> {
+          title = "MySpace · Upcoming Events"
+          val evs = rootObj.optJSONArray("upcomingEvents")
+          if (evs != null && evs.length() > 0) {
+            val sb = StringBuilder()
+            for (j in 0 until minOf(3, evs.length())) {
+              val ev = evs.getJSONObject(j)
+              sb.append("• ").append(ev.optString("dateISO")).append(" ").append(ev.optString("title"))
+              if (j < minOf(3, evs.length()) - 1) sb.append("\\n")
+            }
+            body = sb.toString()
+          } else {
+            body = "Clear schedule ahead · Tap to add an event"
+          }
+        }
+        "quick_memory" -> {
+          title = "MySpace · Memories"
+          body = "Tap to preserve a photo, place or moment from today"
+        }
+        "audio_capture" -> {
+          title = "MySpace · Voice Memo"
+          body = "Tap to start recording immediately offline"
+        }
+      }
+    }
+
+    try {
       views.setTextColor(R.id.widget_title, Color.parseColor(accentColor))
       views.setTextColor(R.id.widget_body, Color.parseColor(textColor))
     } catch (_: Exception) {
     }
-
     views.setTextViewText(R.id.widget_title, title)
     views.setTextViewText(R.id.widget_body, body)
-
-    val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).apply {
-      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    }
-    val pi = PendingIntent.getActivity(
-      context,
-      appWidgetId,
-      launchIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-    views.setOnClickPendingIntent(R.id.widget_container, pi)
+    views.setOnClickPendingIntent(R.id.widget_container, deepLinkIntent(context, resolvedDeepLink, appWidgetId))
     appWidgetManager.updateAppWidget(appWidgetId, views)
   }
 }
@@ -440,6 +644,84 @@ object VellumWidgetRenderer {
 }
 
 function generateProviderKt(spec) {
+  if (spec.kindKey === 'checklist') {
+    return `package ${WIDGET_PACKAGE}
+
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import com.vellum.app.R
+import org.json.JSONArray
+import org.json.JSONObject
+
+class ChecklistWidgetProvider : AppWidgetProvider() {
+  override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+    for (appWidgetId in appWidgetIds) {
+      VellumWidgetRenderer.render(
+        context = context,
+        appWidgetManager = appWidgetManager,
+        appWidgetId = appWidgetId,
+        layoutRes = R.layout.${spec.layout},
+        kindKey = "${spec.kindKey}",
+        defaultTitle = "${spec.label}",
+        defaultBody = "${spec.defaultBody}",
+        deepLink = "${spec.deepLink}"
+      )
+    }
+  }
+
+  override fun onReceive(context: Context, intent: Intent) {
+    super.onReceive(context, intent)
+    if (intent.action == ACTION_TOGGLE_ITEM) {
+      val listId = intent.getStringExtra("list_id") ?: ""
+      val itemId = intent.getStringExtra("item_id") ?: ""
+      if (itemId.isNotEmpty()) {
+        val prefs = context.getSharedPreferences(VellumWidgetBridgeModule.WIDGET_PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(VellumWidgetBridgeModule.WIDGET_SNAPSHOT_KEY, null)
+        if (raw != null) {
+          try {
+            val root = JSONObject(raw)
+            val chk = root.optJSONObject("checklist")
+            val items = chk?.optJSONArray("items")
+            if (items != null) {
+              var doneCount = 0
+              for (i in 0 until items.length()) {
+                val obj = items.getJSONObject(i)
+                if (obj.optString("id") == itemId) {
+                  obj.put("done", !obj.optBoolean("done", false))
+                }
+                if (obj.optBoolean("done", false)) doneCount++
+              }
+              chk.put("done", doneCount)
+            }
+            val pendingRaw = prefs.getString(VellumWidgetBridgeModule.PENDING_CHK_TOGGLES_KEY, "[]") ?: "[]"
+            val pendingArr = try { JSONArray(pendingRaw) } catch (_: Exception) { JSONArray() }
+            pendingArr.put(JSONObject().apply {
+              put("listId", listId)
+              put("itemId", itemId)
+            })
+            prefs.edit()
+              .putString(VellumWidgetBridgeModule.WIDGET_SNAPSHOT_KEY, root.toString())
+              .putString(VellumWidgetBridgeModule.PENDING_CHK_TOGGLES_KEY, pendingArr.toString())
+              .apply()
+          } catch (_: Exception) {
+          }
+        }
+        val mgr = AppWidgetManager.getInstance(context)
+        val ids = mgr.getAppWidgetIds(ComponentName(context, ChecklistWidgetProvider::class.java))
+        onUpdate(context, mgr, ids)
+      }
+    }
+  }
+
+  companion object {
+    const val ACTION_TOGGLE_ITEM = "com.vellum.app.ACTION_TOGGLE_CHECKLIST_ITEM"
+  }
+}
+`;
+  }
   return `package ${WIDGET_PACKAGE}
 
 import android.appwidget.AppWidgetManager
@@ -505,6 +787,305 @@ function xmlEscape(str) {
 }
 
 function generateLayoutXml(spec) {
+  if (spec.kindKey === 'quick_add') {
+    return `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="12dp"
+    android:background="@drawable/widget_bg_skeuo">
+
+    <TextView
+        android:id="@+id/widget_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="MYSPACE · QUICK CAPTURE"
+        android:textSize="11sp"
+        android:textStyle="bold"
+        android:textColor="#B57424" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="7dp"
+        android:orientation="horizontal">
+        <TextView
+            android:id="@+id/btn_quick_note"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="+ Note"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+        <TextView
+            android:id="@+id/btn_quick_journal"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="Journal"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+        <TextView
+            android:id="@+id/btn_quick_memory"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="Memory"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+        <TextView
+            android:id="@+id/btn_quick_checklist"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="Checklist"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+        <TextView
+            android:id="@+id/btn_quick_audio"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="Audio"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+        <TextView
+            android:id="@+id/btn_quick_voice"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="Voice"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+        <TextView
+            android:id="@+id/btn_quick_link"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:paddingVertical="8dp"
+            android:paddingHorizontal="6dp"
+            android:gravity="center"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="Save Link"
+            android:textStyle="bold"
+            android:textSize="11.5sp"
+            android:textColor="#262019"
+            android:clickable="true" />
+    </LinearLayout>
+</LinearLayout>
+`;
+  }
+
+  if (spec.kindKey === 'minimal_actions') {
+    return `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="horizontal"
+    android:gravity="center_vertical"
+    android:padding="8dp"
+    android:background="@drawable/widget_bg_skeuo">
+
+    <TextView
+        android:id="@+id/btn_min_note"
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="5dp"
+        android:paddingVertical="9dp"
+        android:gravity="center"
+        android:background="@drawable/widget_pill_skeuo"
+        android:text="+ Note"
+        android:textStyle="bold"
+        android:textSize="12sp"
+        android:textColor="#262019"
+        android:clickable="true" />
+    <TextView
+        android:id="@+id/btn_min_audio"
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="5dp"
+        android:paddingVertical="9dp"
+        android:gravity="center"
+        android:background="@drawable/widget_pill_skeuo"
+        android:text="Audio"
+        android:textStyle="bold"
+        android:textSize="12sp"
+        android:textColor="#262019"
+        android:clickable="true" />
+    <TextView
+        android:id="@+id/btn_min_voice"
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="5dp"
+        android:paddingVertical="9dp"
+        android:gravity="center"
+        android:background="@drawable/widget_pill_skeuo"
+        android:text="Voice"
+        android:textStyle="bold"
+        android:textSize="12sp"
+        android:textColor="#262019"
+        android:clickable="true" />
+    <TextView
+        android:id="@+id/btn_min_link"
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="wrap_content"
+        android:paddingVertical="9dp"
+        android:gravity="center"
+        android:background="@drawable/widget_pill_skeuo"
+        android:text="Link"
+        android:textStyle="bold"
+        android:textSize="12sp"
+        android:textColor="#262019"
+        android:clickable="true" />
+</LinearLayout>
+`;
+  }
+
+  if (spec.kindKey === 'checklist') {
+    return `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="12dp"
+    android:background="@drawable/widget_bg_skeuo">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="6dp">
+        <TextView
+            android:id="@+id/widget_title"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="wrap_content"
+            android:text="MySpace · Checklist"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:textColor="#B57424"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:clickable="true" />
+        <TextView
+            android:id="@+id/chk_add_btn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingHorizontal="9dp"
+            android:paddingVertical="3dp"
+            android:background="@drawable/widget_pill_skeuo"
+            android:text="+ New"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:textColor="#262019"
+            android:clickable="true" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/chk_row_0"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="3dp"
+        android:text="☐ Task 1"
+        android:textSize="12.5sp"
+        android:textColor="#262019"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:clickable="true" />
+    <TextView
+        android:id="@+id/chk_row_1"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="3dp"
+        android:text="☐ Task 2"
+        android:textSize="12.5sp"
+        android:textColor="#262019"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:clickable="true" />
+    <TextView
+        android:id="@+id/chk_row_2"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="3dp"
+        android:text="☐ Task 3"
+        android:textSize="12.5sp"
+        android:textColor="#262019"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:clickable="true" />
+    <TextView
+        android:id="@+id/chk_row_3"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="3dp"
+        android:text="☐ Task 4"
+        android:textSize="12.5sp"
+        android:textColor="#262019"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:clickable="true" />
+</LinearLayout>
+`;
+  }
+
   const bgDrawable = spec.kindKey === 'sticky_notes' ? '@drawable/widget_bg_sticky' : '@drawable/widget_bg_skeuo';
   return `<?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -712,6 +1293,44 @@ function generatePreviewLayoutXml(spec) {
   }
 }
 
+function generateFallbackPreviewDrawableXml(spec) {
+  const accent = spec.kind === 'audio_capture'
+    ? '#C9653B'
+    : spec.kind === 'saved_links'
+    ? '#3E8473'
+    : '#B57424';
+  return `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <size android:width="240dp" android:height="140dp" />
+            <solid android:color="#FDF9F1" />
+            <stroke android:width="1.5dp" android:color="#E5DAC5" />
+            <corners android:radius="18dp" />
+        </shape>
+    </item>
+    <item android:top="16dp" android:left="16dp" android:right="120dp" android:bottom="112dp">
+        <shape android:shape="rectangle">
+            <solid android:color="${accent}" />
+            <corners android:radius="6dp" />
+        </shape>
+    </item>
+    <item android:top="44dp" android:left="16dp" android:right="16dp" android:bottom="58dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#F4ECE0" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+    <item android:top="94dp" android:left="16dp" android:right="16dp" android:bottom="16dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#EFE4D2" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+</layer-list>
+`;
+}
+
 function generateProviderInfoXml(spec, v31) {
   const v31Attrs = v31
     ? `
@@ -903,6 +1522,17 @@ const withVellumWidgets = (config) => {
     const app = manifest.application?.[0];
     if (!app) return mod;
 
+    manifest['uses-permission'] = manifest['uses-permission'] || [];
+    for (const permName of [
+      'android.permission.ACCESS_NETWORK_STATE',
+      'android.permission.ACCESS_WIFI_STATE',
+      'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+    ]) {
+      if (!manifest['uses-permission'].some((p) => p.$?.['android:name'] === permName)) {
+        manifest['uses-permission'].push({ $: { 'android:name': permName } });
+      }
+    }
+
     manifest.queries = manifest.queries || [];
     let qBlock = manifest.queries[0];
     if (!qBlock) {
@@ -917,6 +1547,14 @@ const withVellumWidgets = (config) => {
       qBlock.intent.push({
         action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
         category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+      });
+    }
+    const hasSpeechQuery = qBlock.intent.some((i) =>
+      (i.action || []).some((a) => a.$?.['android:name'] === 'android.speech.RecognitionService'),
+    );
+    if (!hasSpeechQuery) {
+      qBlock.intent.push({
+        action: [{ $: { 'android:name': 'android.speech.RecognitionService' } }],
       });
     }
     app.receiver = app.receiver || [];
@@ -1104,167 +1742,7 @@ subprojects { subproject ->
   config = withDangerousMod(config, [
     'android',
     (mod) => {
-      const projectRoot = mod.modRequest.projectRoot;
-      const androidRoot = mod.modRequest.platformProjectRoot;
-      const widgetSrcDir = path.join(
-        androidRoot,
-        'app/src/main/java/com/vellum/app/widgets',
-      );
-      const drawableDir = path.join(androidRoot, 'app/src/main/res/drawable');
-      const drawableNodpiDir = path.join(androidRoot, 'app/src/main/res/drawable-nodpi');
-      const layoutDir = path.join(androidRoot, 'app/src/main/res/layout');
-      const xmlDir = path.join(androidRoot, 'app/src/main/res/xml');
-      const xmlV31Dir = path.join(androidRoot, 'app/src/main/res/xml-v31');
-
-      ensureDir(widgetSrcDir);
-      ensureDir(drawableDir);
-      ensureDir(drawableNodpiDir);
-      ensureDir(layoutDir);
-      ensureDir(xmlDir);
-      ensureDir(xmlV31Dir);
-
-      fs.writeFileSync(
-        path.join(widgetSrcDir, 'VellumWidgetBridgeModule.kt'),
-        generateAndroidBridgeModule(),
-      );
-      fs.writeFileSync(
-        path.join(widgetSrcDir, 'VellumWidgetBridgePackage.kt'),
-        generateAndroidPackage(),
-      );
-      fs.writeFileSync(
-        path.join(widgetSrcDir, 'VellumWidgetRenderer.kt'),
-        generateAndroidBaseHelper(),
-      );
-
-      fs.writeFileSync(path.join(drawableDir, 'widget_bg_skeuo.xml'), generateBgSkeuoXml());
-      fs.writeFileSync(path.join(drawableDir, 'widget_bg_sticky.xml'), generateBgStickyXml());
-      fs.writeFileSync(path.join(drawableDir, 'widget_pill_skeuo.xml'), generatePillSkeuoXml());
-
-      const previewAssetRoot = path.join(projectRoot, 'assets', 'widget_previews');
-
-      for (const spec of WIDGET_SPECS) {
-        fs.writeFileSync(
-          path.join(widgetSrcDir, `${spec.name}.kt`),
-          generateProviderKt(spec),
-        );
-        fs.writeFileSync(
-          path.join(layoutDir, `${spec.layout}.xml`),
-          generateLayoutXml(spec),
-        );
-        fs.writeFileSync(
-          path.join(layoutDir, `${spec.previewLayout}.xml`),
-          generatePreviewLayoutXml(spec),
-        );
-        fs.writeFileSync(
-          path.join(xmlDir, `${spec.info}.xml`),
-          generateProviderInfoXml(spec, false),
-        );
-        fs.writeFileSync(
-          path.join(xmlV31Dir, `${spec.info}.xml`),
-          generateProviderInfoXml(spec, true),
-        );
-
-        const pngSrc = path.join(previewAssetRoot, `${spec.previewDrawable}.png`);
-        if (fs.existsSync(pngSrc)) {
-          fs.copyFileSync(
-            pngSrc,
-            path.join(drawableNodpiDir, `${spec.previewDrawable}.png`),
-          );
-        }
-      }
-
-      const proguardFile = path.join(androidRoot, 'app/proguard-rules.pro');
-      if (fs.existsSync(proguardFile)) {
-        const pg = fs.readFileSync(proguardFile, 'utf8');
-        const requiredRules = [
-          '-keep class com.vellum.app.widgets.** { *; }',
-          '-keepclassmembers class com.vellum.app.widgets.** { *; }',
-          '-keep class com.vellum.app.security.** { *; }',
-          '-keep class com.vellum.app.autofill.** { *; }',
-          '-keep class com.vellum.app.sync.** { *; }',
-          '-keep class com.vellum.app.MySpaceNativePackage { *; }',
-          '-keep class androidx.work.** { *; }',
-          '-keep class * extends androidx.room.RoomDatabase { *; }',
-          '-keep class androidx.startup.** { *; }',
-        ];
-        const missing = requiredRules.filter((r) => !pg.includes(r));
-        if (missing.length > 0) {
-          fs.writeFileSync(proguardFile, `${pg.trimEnd()}\n${missing.join('\n')}\n`);
-        }
-      }
-
-      // Write MySpace native Kotlin modules (Crypto, Biometrics, Autofill, WorkManager Sync)
-      const baseKotlinDir = path.join(androidRoot, 'app/src/main/java/com/vellum/app');
-      const secDir = path.join(baseKotlinDir, 'security');
-      const afDir = path.join(baseKotlinDir, 'autofill');
-      const syncDir = path.join(baseKotlinDir, 'sync');
-      const valuesDir = path.join(androidRoot, 'app/src/main/res/values');
-      const valuesV31Dir = path.join(androidRoot, 'app/src/main/res/values-v31');
-      ensureDir(secDir);
-      ensureDir(afDir);
-      ensureDir(syncDir);
-      ensureDir(valuesDir);
-      ensureDir(valuesV31Dir);
-
-      fs.writeFileSync(path.join(secDir, 'MySpaceCryptoModule.kt'), generateCryptoModuleKt());
-      fs.writeFileSync(path.join(secDir, 'MySpaceBiometricDeviceModule.kt'), generateBiometricDeviceModuleKt());
-      fs.writeFileSync(path.join(afDir, 'MySpaceAutofillStore.kt'), generateAutofillStoreKt());
-      fs.writeFileSync(path.join(afDir, 'MySpaceAutofillService.kt'), generateAutofillServiceKt());
-      fs.writeFileSync(path.join(afDir, 'MySpaceAutofillAuthActivity.kt'), generateAutofillAuthActivityKt());
-      fs.writeFileSync(path.join(afDir, 'MySpaceAutofillModule.kt'), generateAutofillModuleKt());
-      fs.writeFileSync(path.join(syncDir, 'MySpaceSyncWorker.kt'), generateSyncWorkerKt());
-      fs.writeFileSync(path.join(syncDir, 'MySpaceSyncModule.kt'), generateSyncModuleKt());
-      fs.writeFileSync(path.join(syncDir, 'MySpaceDriveSafModule.kt'), generateDriveSafModuleKt());
-      fs.writeFileSync(path.join(baseKotlinDir, 'MySpaceNativePackage.kt'), generateNativePackageKt());
-      fs.writeFileSync(path.join(xmlDir, 'autofill_service_config.xml'), generateAutofillServiceXml());
-
-      // Fix SplashScreen drawable & themes cleanly (removes default geometric template)
-      fs.writeFileSync(
-        path.join(drawableDir, 'splashscreen.xml'),
-        `<?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-  <item android:drawable="@color/splashscreen_background"/>
-  <item>
-    <bitmap android:gravity="center" android:src="@drawable/splashscreen_logo"/>
-  </item>
-</layer-list>
-`,
-      );
-      const staleBgXml = path.join(drawableDir, 'ic_launcher_background.xml');
-      if (fs.existsSync(staleBgXml)) fs.unlinkSync(staleBgXml);
-
-      fs.writeFileSync(
-        path.join(valuesDir, 'styles.xml'),
-        `<resources xmlns:tools="http://schemas.android.com/tools">
-  <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
-    <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
-    <item name="colorPrimary">@color/colorPrimary</item>
-    <item name="android:statusBarColor">@android:color/transparent</item>
-    <item name="android:navigationBarColor">@android:color/transparent</item>
-  </style>
-  <style name="Theme.App.SplashScreen" parent="AppTheme">
-    <item name="android:windowBackground">@drawable/splashscreen</item>
-  </style>
-  <style name="Theme.AppCompat.Translucent.NoTitleBar" parent="Theme.AppCompat.Light.NoActionBar">
-    <item name="android:windowIsTranslucent">true</item>
-    <item name="android:windowBackground">@android:color/transparent</item>
-    <item name="android:windowNoTitle">true</item>
-    <item name="android:backgroundDimEnabled">false</item>
-  </style>
-</resources>
-`,
-      );
-      fs.writeFileSync(
-        path.join(valuesV31Dir, 'styles.xml'),
-        `<resources>
-  <style name="Theme.App.SplashScreen" parent="AppTheme">
-    <item name="android:windowBackground">@drawable/splashscreen</item>
-    <item name="android:windowSplashScreenBackground">@color/splashscreen_background</item>
-    <item name="android:windowSplashScreenAnimatedIcon">@drawable/splashscreen_logo</item>
-  </style>
-</resources>
-`,
-      );
+      applyAndroidWidgetsAndNatives(mod.modRequest.projectRoot, mod.modRequest.platformProjectRoot);
       return mod;
     },
   ]);
@@ -1327,4 +1805,145 @@ RCT_EXTERN_METHOD(refreshAllWidgets:(RCTPromiseResolveBlock)resolve rejecter:(RC
   return config;
 };
 
+function applyAndroidWidgetsAndNatives(projectRoot, androidRoot) {
+  const widgetSrcDir = path.join(androidRoot, 'app/src/main/java/com/vellum/app/widgets');
+  const drawableDir = path.join(androidRoot, 'app/src/main/res/drawable');
+  const drawableNodpiDir = path.join(androidRoot, 'app/src/main/res/drawable-nodpi');
+  const layoutDir = path.join(androidRoot, 'app/src/main/res/layout');
+  const xmlDir = path.join(androidRoot, 'app/src/main/res/xml');
+  const xmlV31Dir = path.join(androidRoot, 'app/src/main/res/xml-v31');
+
+  ensureDir(widgetSrcDir);
+  ensureDir(drawableDir);
+  ensureDir(drawableNodpiDir);
+  ensureDir(layoutDir);
+  ensureDir(xmlDir);
+  ensureDir(xmlV31Dir);
+
+  fs.writeFileSync(path.join(widgetSrcDir, 'VellumWidgetBridgeModule.kt'), generateAndroidBridgeModule());
+  fs.writeFileSync(path.join(widgetSrcDir, 'VellumWidgetBridgePackage.kt'), generateAndroidPackage());
+  fs.writeFileSync(path.join(widgetSrcDir, 'VellumWidgetRenderer.kt'), generateAndroidBaseHelper());
+
+  fs.writeFileSync(path.join(drawableDir, 'widget_bg_skeuo.xml'), generateBgSkeuoXml());
+  fs.writeFileSync(path.join(drawableDir, 'widget_bg_sticky.xml'), generateBgStickyXml());
+  fs.writeFileSync(path.join(drawableDir, 'widget_pill_skeuo.xml'), generatePillSkeuoXml());
+
+  const previewAssetRoot = path.join(projectRoot, 'assets', 'widget_previews');
+
+  for (const spec of WIDGET_SPECS) {
+    fs.writeFileSync(path.join(widgetSrcDir, `${spec.name}.kt`), generateProviderKt(spec));
+    fs.writeFileSync(path.join(layoutDir, `${spec.layout}.xml`), generateLayoutXml(spec));
+    fs.writeFileSync(path.join(layoutDir, `${spec.previewLayout}.xml`), generatePreviewLayoutXml(spec));
+    fs.writeFileSync(path.join(xmlDir, `${spec.info}.xml`), generateProviderInfoXml(spec, false));
+    fs.writeFileSync(path.join(xmlV31Dir, `${spec.info}.xml`), generateProviderInfoXml(spec, true));
+
+    const pngSrc = path.join(previewAssetRoot, `${spec.previewDrawable}.png`);
+    if (fs.existsSync(pngSrc)) {
+      fs.copyFileSync(pngSrc, path.join(drawableNodpiDir, `${spec.previewDrawable}.png`));
+    } else {
+      fs.writeFileSync(
+        path.join(drawableDir, `${spec.previewDrawable}.xml`),
+        generateFallbackPreviewDrawableXml(spec),
+      );
+    }
+  }
+
+  const proguardFile = path.join(androidRoot, 'app/proguard-rules.pro');
+  if (fs.existsSync(proguardFile)) {
+    const pg = fs.readFileSync(proguardFile, 'utf8');
+    const requiredRules = [
+      '-keep class com.vellum.app.widgets.** { *; }',
+      '-keepclassmembers class com.vellum.app.widgets.** { *; }',
+      '-keep class com.vellum.app.security.** { *; }',
+      '-keep class com.vellum.app.autofill.** { *; }',
+      '-keep class com.vellum.app.sync.** { *; }',
+      '-keep class com.vellum.app.speech.** { *; }',
+      '-keep class com.vellum.app.MySpaceNativePackage { *; }',
+      '-keep class androidx.work.** { *; }',
+      '-keep class * extends androidx.room.RoomDatabase { *; }',
+      '-keep class androidx.startup.** { *; }',
+    ];
+    const missing = requiredRules.filter((r) => !pg.includes(r));
+    if (missing.length > 0) {
+      fs.writeFileSync(proguardFile, `${pg.trimEnd()}\n${missing.join('\n')}\n`);
+    }
+  }
+
+  const baseKotlinDir = path.join(androidRoot, 'app/src/main/java/com/vellum/app');
+  const secDir = path.join(baseKotlinDir, 'security');
+  const afDir = path.join(baseKotlinDir, 'autofill');
+  const syncDir = path.join(baseKotlinDir, 'sync');
+  const speechDir = path.join(baseKotlinDir, 'speech');
+  const valuesDir = path.join(androidRoot, 'app/src/main/res/values');
+  const valuesV31Dir = path.join(androidRoot, 'app/src/main/res/values-v31');
+  ensureDir(secDir);
+  ensureDir(afDir);
+  ensureDir(syncDir);
+  ensureDir(speechDir);
+  ensureDir(valuesDir);
+  ensureDir(valuesV31Dir);
+
+  fs.writeFileSync(path.join(secDir, 'MySpaceCryptoModule.kt'), generateCryptoModuleKt());
+  fs.writeFileSync(path.join(secDir, 'MySpaceBiometricDeviceModule.kt'), generateBiometricDeviceModuleKt());
+  fs.writeFileSync(path.join(afDir, 'MySpaceAutofillStore.kt'), generateAutofillStoreKt());
+  fs.writeFileSync(path.join(afDir, 'MySpaceAutofillService.kt'), generateAutofillServiceKt());
+  fs.writeFileSync(path.join(afDir, 'MySpaceAutofillAuthActivity.kt'), generateAutofillAuthActivityKt());
+  fs.writeFileSync(path.join(afDir, 'MySpaceAutofillModule.kt'), generateAutofillModuleKt());
+  fs.writeFileSync(path.join(syncDir, 'MySpaceSyncWorker.kt'), generateSyncWorkerKt());
+  fs.writeFileSync(path.join(syncDir, 'MySpaceSyncModule.kt'), generateSyncModuleKt());
+  fs.writeFileSync(path.join(syncDir, 'MySpaceDriveSafModule.kt'), generateDriveSafModuleKt());
+  fs.writeFileSync(path.join(syncDir, 'MySpaceWifiSyncModule.kt'), generateWifiSyncModuleKt());
+  fs.writeFileSync(path.join(speechDir, 'MySpaceSpeechModule.kt'), generateSpeechModuleKt());
+  fs.writeFileSync(path.join(baseKotlinDir, 'MySpaceNativePackage.kt'), generateNativePackageKt());
+  fs.writeFileSync(path.join(xmlDir, 'autofill_service_config.xml'), generateAutofillServiceXml());
+
+  fs.writeFileSync(
+    path.join(drawableDir, 'splashscreen.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <item android:drawable="@color/splashscreen_background"/>
+  <item>
+    <bitmap android:gravity="center" android:src="@drawable/splashscreen_logo"/>
+  </item>
+</layer-list>
+`,
+  );
+  const staleBgXml = path.join(drawableDir, 'ic_launcher_background.xml');
+  if (fs.existsSync(staleBgXml)) fs.unlinkSync(staleBgXml);
+
+  fs.writeFileSync(
+    path.join(valuesDir, 'styles.xml'),
+    `<resources xmlns:tools="http://schemas.android.com/tools">
+  <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
+    <item name="colorPrimary">@color/colorPrimary</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+  </style>
+  <style name="Theme.App.SplashScreen" parent="AppTheme">
+    <item name="android:windowBackground">@drawable/splashscreen</item>
+  </style>
+  <style name="Theme.AppCompat.Translucent.NoTitleBar" parent="Theme.AppCompat.Light.NoActionBar">
+    <item name="android:windowIsTranslucent">true</item>
+    <item name="android:windowBackground">@android:color/transparent</item>
+    <item name="android:windowNoTitle">true</item>
+    <item name="android:backgroundDimEnabled">false</item>
+  </style>
+</resources>
+`,
+  );
+  fs.writeFileSync(
+    path.join(valuesV31Dir, 'styles.xml'),
+    `<resources>
+  <style name="Theme.App.SplashScreen" parent="AppTheme">
+    <item name="android:windowBackground">@drawable/splashscreen</item>
+    <item name="android:windowSplashScreenBackground">@color/splashscreen_background</item>
+    <item name="android:windowSplashScreenAnimatedIcon">@drawable/splashscreen_logo</item>
+  </style>
+</resources>
+`,
+  );
+}
+
+withVellumWidgets.applyAndroidWidgetsAndNatives = applyAndroidWidgetsAndNatives;
 module.exports = withVellumWidgets;

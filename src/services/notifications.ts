@@ -122,6 +122,16 @@ function buildTriggerForEvent(
 ): Notifications.NotificationTriggerInput {
   const hour = triggerDate.getHours();
   const minute = triggerDate.getMinutes();
+  const interval = event.recurrenceInterval ?? 1;
+  const weekdays = event.recurrenceWeekdays ?? [];
+
+  if (interval > 1 || (event.recurrence === 'weekly' && weekdays.length > 1)) {
+    return {
+      type: Notifications.SchedulableTriggerInputTypes.DATE,
+      channelId,
+      date: triggerDate,
+    };
+  }
 
   switch (event.recurrence) {
     case 'daily':
@@ -131,14 +141,16 @@ function buildTriggerForEvent(
         hour,
         minute,
       };
-    case 'weekly':
+    case 'weekly': {
+      const targetDay = weekdays.length === 1 ? weekdays[0] : triggerDate.getDay();
       return {
         type: Notifications.SchedulableTriggerInputTypes.WEEKLY,
         channelId,
-        weekday: triggerDate.getDay() + 1, // 1=Sunday .. 7=Saturday
+        weekday: targetDay + 1, // 1=Sunday .. 7=Saturday
         hour,
         minute,
       };
+    }
     case 'monthly':
       return {
         type: Notifications.SchedulableTriggerInputTypes.MONTHLY,
@@ -166,6 +178,23 @@ function buildTriggerForEvent(
   }
 }
 
+function formatOffsetLabel(offsetMin: number): string {
+  if (offsetMin === 0) return 'Starting now';
+  if (offsetMin >= 10080 && offsetMin % 10080 === 0) {
+    const weeks = Math.round(offsetMin / 10080);
+    return weeks === 1 ? 'In 1 week' : `In ${weeks} weeks`;
+  }
+  if (offsetMin >= 1440) {
+    const days = Math.round(offsetMin / 1440);
+    return days === 1 ? 'In 1 day' : `In ${days} days`;
+  }
+  if (offsetMin >= 60) {
+    const hrs = Math.round(offsetMin / 60);
+    return hrs === 1 ? 'In 1 hour' : `In ${hrs} hrs`;
+  }
+  return `In ${offsetMin} min`;
+}
+
 export async function scheduleEventReminders(
   event: CalendarEvent,
   protectedPreview: boolean,
@@ -177,6 +206,9 @@ export async function scheduleEventReminders(
   ]);
 
   if (prefs && !prefs.calendar) {
+    return [];
+  }
+  if (event.completedAt) {
     return [];
   }
 
@@ -193,11 +225,19 @@ export async function scheduleEventReminders(
   if (!granted) return [];
 
   const baseDate = parseDateISO(event.dateISO);
-  if (event.timeStart) {
+  if (!event.isAllDay && event.timeStart) {
     const [hh, mm] = event.timeStart.split(':').map(Number);
     baseDate.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
   } else {
     baseDate.setHours(9, 0, 0, 0);
+  }
+
+  if (event.recurrenceEndISO) {
+    const endDate = parseDateISO(event.recurrenceEndISO);
+    endDate.setHours(23, 59, 59, 999);
+    if (Date.now() > endDate.getTime()) {
+      return [];
+    }
   }
 
   const scheduledIds: string[] = [];
@@ -207,19 +247,37 @@ export async function scheduleEventReminders(
     if (seenOffsets.has(offsetMin)) continue;
     seenOffsets.add(offsetMin);
 
-    const triggerDate = new Date(baseDate.getTime() - offsetMin * 60_000);
-    if (event.recurrence === 'none' && triggerDate.getTime() <= Date.now() + 2000) {
-      continue;
+    let triggerDate = new Date(baseDate.getTime() - offsetMin * 60_000);
+    if (triggerDate.getTime() <= Date.now() + 2000) {
+      if (event.recurrence === 'none') continue;
+      // Advance next concrete trigger if recurring with custom interval/DATE trigger
+      const stepDays =
+        event.recurrence === 'daily'
+          ? Math.max(1, event.recurrenceInterval ?? 1)
+          : event.recurrence === 'weekly'
+          ? Math.max(1, event.recurrenceInterval ?? 1) * 7
+          : event.recurrence === 'monthly'
+          ? 30 * Math.max(1, event.recurrenceInterval ?? 1)
+          : event.recurrence === 'yearly'
+          ? 365 * Math.max(1, event.recurrenceInterval ?? 1)
+          : Math.max(1, event.recurrenceInterval ?? 1);
+      while (triggerDate.getTime() <= Date.now() + 2000) {
+        triggerDate = new Date(triggerDate.getTime() + stepDays * 86_400_000);
+      }
+      if (event.recurrenceEndISO) {
+        const endDate = parseDateISO(event.recurrenceEndISO);
+        endDate.setHours(23, 59, 59, 999);
+        if (triggerDate.getTime() > endDate.getTime()) continue;
+      }
     }
 
-    const offsetLabel =
-      offsetMin === 0
-        ? 'Starting now'
-        : offsetMin >= 1440
-        ? `In ${Math.round(offsetMin / 1440)} day(s)`
-        : offsetMin >= 60
-        ? `In ${Math.round(offsetMin / 60)} hr`
-        : `In ${offsetMin} min`;
+    const offsetLabel = formatOffsetLabel(offsetMin);
+    const timeDetail = event.isAllDay
+      ? 'All day'
+      : event.timeStart
+      ? ` · ${event.timeStart}`
+      : '';
+    const locDetail = event.location ? ` · ${event.location}` : '';
 
     try {
       const id = await Notifications.scheduleNotificationAsync({
@@ -227,7 +285,7 @@ export async function scheduleEventReminders(
           title: protectedPreview ? 'MySpace Reminder' : event.title,
           body: protectedPreview
             ? 'You have an upcoming scheduled event in MySpace.'
-            : `${offsetLabel}${event.timeStart ? ` · ${event.timeStart}` : ''}${
+            : `${offsetLabel}${timeDetail}${locDetail}${
                 event.description ? ` — ${event.description}` : ''
               }`,
           data: {
@@ -250,6 +308,41 @@ export async function scheduleEventReminders(
   }
 
   return scheduledIds;
+}
+
+export async function snoozeEventReminder(
+  event: CalendarEvent,
+  delayMinutes: number,
+  protectedPreview: boolean,
+  prefs?: NotificationCategoryPrefs,
+): Promise<string | null> {
+  if (prefs && !prefs.calendar) return null;
+  const granted = await ensureNotificationPermission();
+  if (!granted) return null;
+  const triggerAt = new Date(Date.now() + Math.max(1, delayMinutes) * 60_000);
+  try {
+    return await Notifications.scheduleNotificationAsync({
+      content: {
+        title: protectedPreview ? 'MySpace Snoozed Reminder' : `Snoozed: ${event.title}`,
+        body: protectedPreview
+          ? 'Tap to open your reminder in MySpace.'
+          : event.description || 'Tap to view event details.',
+        data: {
+          kind: 'calendar',
+          eventId: event.id,
+          dateISO: event.dateISO,
+          route: 'Calendar',
+        },
+      },
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.DATE,
+        channelId: NOTIFICATION_CHANNELS.calendar,
+        date: triggerAt,
+      },
+    });
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -533,6 +626,7 @@ export async function reconcileAllNotifications(): Promise<void> {
 
     // 1. Reconcile calendar events
     for (const ev of events) {
+      if (ev.completedAt) continue;
       const existingIds = ev.notificationIds ?? (ev.notificationId ? [ev.notificationId] : []);
       const offsets = ev.reminderOffsets ?? (ev.reminderMinutesBefore !== null ? [ev.reminderMinutesBefore] : []);
       if (offsets.length === 0) continue;

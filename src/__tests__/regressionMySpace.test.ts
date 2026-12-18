@@ -216,27 +216,17 @@ jest.mock('../db/database', () => {
       }
       if (s.startsWith('insert or replace into calendar_events')) {
         tables.calendar_events = tables.calendar_events.filter((e) => e.id !== params[0]);
-        tables.calendar_events.push({
-          id: params[0],
-          title: params[1],
-          description: params[2],
-          date_iso: params[3],
-          time_start: params[4],
-          time_end: params[5],
-          color_hex: params[6],
-          category_id: params[7],
-          recurrence: params[8],
-          reminder_minutes: params[9],
-          notification_id: params[10],
-          reminder_offsets_json: params[11],
-          notification_ids_json: params[12],
-          linked_note_id: params[13],
-          attachment_uri: params[14],
-          is_important: params[15],
-          is_sample: params[16],
-          created_at: params[17],
-          updated_at: params[18],
-        });
+        const colsMatch = sql.match(/insert or replace into calendar_events\s*\(([\s\S]*?)\)\s*values/i);
+        const rowObj: Record<string, any> = {};
+        if (colsMatch) {
+          colsMatch[1]
+            .split(',')
+            .map((c) => c.trim())
+            .forEach((col, idx) => {
+              rowObj[col] = params[idx];
+            });
+        }
+        tables.calendar_events.push(rowObj);
       }
     },
     __tables: tables,
@@ -249,12 +239,13 @@ jest.mock('../db/database', () => {
 });
 
 describe('MySpace Regression & Reliability Suite', () => {
-  test('Default theme is Light + Skeuomorphic with Warm Notebook Gold accent and 8 widgets', () => {
+  test('Default theme is Light + Skeuomorphic with Warm Notebook Gold accent and 12 widgets', () => {
     expect(DEFAULT_APP_SETTINGS.themeMode).toBe('light');
     expect(DEFAULT_APP_SETTINGS.morphismStyle).toBe('skeuomorphic');
     expect(DEFAULT_APP_SETTINGS.accentId).toBe('amber');
-    expect(DEFAULT_WIDGET_CONFIGS).toHaveLength(8);
+    expect(DEFAULT_WIDGET_CONFIGS).toHaveLength(12);
     expect(DEFAULT_WIDGET_CONFIGS.some((w) => w.kind === 'calendar')).toBe(true);
+    expect(DEFAULT_WIDGET_CONFIGS.some((w) => w.kind === 'saved_links')).toBe(true);
   });
 
   test('Centralised error mapper hides raw SQLite codes and technical jargon', () => {

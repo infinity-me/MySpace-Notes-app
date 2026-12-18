@@ -25,6 +25,7 @@ import {
 import { decryptStringAESGCM, encryptStringAESGCM } from '../security/crypto';
 import { syncGratitudeForNote } from './gratitudeRepo';
 import { toDateISO } from '../utils/date';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 const DEFAULT_APPEARANCE: NoteAppearance = {
   backgroundType: 'default',
@@ -64,6 +65,9 @@ interface NoteProjectionRow {
   word_count: number;
   is_sample: number;
   sort_order: number;
+  priority?: string;
+  last_accessed_at?: number;
+  revision?: number;
   reminder_at: number | null;
   notification_id: string | null;
   created_at: number;
@@ -77,6 +81,7 @@ const PROJECTION_COLUMNS = `
   n.event_date, n.location_name, n.memory_type, n.journal_period, n.checklist_done,
   n.checklist_total, n.attachment_count, n.cover_thumbnail_uri, n.has_audio, n.has_pdf,
   n.has_links, n.is_shared, n.word_count, n.is_sample, n.sort_order,
+  n.priority, n.last_accessed_at, n.revision,
   n.reminder_at, n.notification_id, n.created_at, n.updated_at
 `;
 
@@ -148,6 +153,9 @@ function mapProjectionRow(r: NoteProjectionRow, tags: Tag[]): NoteListItem {
     wordCount: r.word_count,
     isSample: Boolean(r.is_sample),
     sortOrder: r.sort_order,
+    priority: (r.priority as 'low' | 'medium' | 'high' | 'urgent' | undefined) ?? 'medium',
+    lastAccessedAt: r.last_accessed_at ?? r.updated_at,
+    revision: r.revision ?? 1,
     reminderAt: r.reminder_at ?? null,
     notificationId: r.notification_id ?? null,
     tags,
@@ -349,30 +357,44 @@ export async function queryNoteListItems(
 
   let orderBy = 'n.is_pinned DESC, n.updated_at DESC';
   const sort = smartView === 'recent_created' ? 'created_desc' : options.sortBy ?? 'pinned_first';
+  const pinPrefix =
+    options.pinnedFirst === true && sort !== 'pinned_first' ? 'n.is_pinned DESC, ' : '';
   switch (sort) {
     case 'updated_desc':
-      orderBy = 'n.updated_at DESC';
+      orderBy = `${pinPrefix}n.updated_at DESC`;
+      break;
+    case 'updated_asc':
+      orderBy = `${pinPrefix}n.updated_at ASC`;
       break;
     case 'created_desc':
-      orderBy = 'n.created_at DESC';
+      orderBy = `${pinPrefix}n.created_at DESC`;
       break;
     case 'created_asc':
-      orderBy = 'n.created_at ASC';
+      orderBy = `${pinPrefix}n.created_at ASC`;
       break;
     case 'alpha_asc':
-      orderBy = 'LOWER(n.title) ASC, n.updated_at DESC';
+      orderBy = `${pinPrefix}LOWER(n.title) ASC, n.updated_at DESC`;
       break;
     case 'alpha_desc':
-      orderBy = 'LOWER(n.title) DESC, n.updated_at DESC';
+      orderBy = `${pinPrefix}LOWER(n.title) DESC, n.updated_at DESC`;
       break;
     case 'custom_order':
-      orderBy = 'n.sort_order ASC, n.updated_at DESC';
+      orderBy = `${pinPrefix}n.sort_order ASC, n.updated_at DESC`;
       break;
     case 'color':
-      orderBy = 'COALESCE(n.color_hex, "zzzz") ASC, n.updated_at DESC';
+      orderBy = `${pinPrefix}COALESCE(n.color_hex, "zzzz") ASC, n.updated_at DESC`;
       break;
     case 'category':
-      orderBy = 'COALESCE(n.category_id, "zzzz") ASC, n.updated_at DESC';
+      orderBy = `${pinPrefix}COALESCE(n.category_id, "zzzz") ASC, n.updated_at DESC`;
+      break;
+    case 'priority':
+      orderBy = `${pinPrefix}CASE COALESCE(n.priority, 'medium') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC, n.updated_at DESC`;
+      break;
+    case 'kind':
+      orderBy = `${pinPrefix}n.kind ASC, n.updated_at DESC`;
+      break;
+    case 'recent_accessed':
+      orderBy = `${pinPrefix}COALESCE(NULLIF(n.last_accessed_at, 0), n.updated_at) DESC`;
       break;
     case 'pinned_first':
     default:
@@ -723,6 +745,24 @@ export async function saveNote(input: SaveNoteInput): Promise<string> {
       input.mood,
     );
   }
+  enqueueLocalSyncOp('note', id, 'upsert', {
+    kind: input.kind ?? 'note',
+    title: isLocked ? 'Locked Note' : input.title ?? '',
+    excerpt: isLocked ? '' : computeExcerpt(input.document),
+    documentJson: isLocked ? '' : JSON.stringify(input.document),
+    plainText: isLocked ? '' : documentToPlainText(input.document),
+    wordCount: isLocked ? 0 : computeWordCount(input.document),
+    folderId: input.folderId ?? null,
+    categoryId: input.categoryId ?? null,
+    isPinned: Boolean(input.isPinned),
+    isFavourite: Boolean(input.isFavourite),
+    isLocked,
+    isHidden: Boolean(input.isHidden),
+    appearanceJson: JSON.stringify(input.appearance ?? DEFAULT_APPEARANCE),
+    mood: input.mood ?? null,
+    eventDate: input.eventDate ?? null,
+    updatedAt: Date.now(),
+  });
   return id;
 }
 
@@ -1121,6 +1161,9 @@ export async function permanentlyDeleteNotes(noteIds: string[]): Promise<void> {
     await db.runAsync(`DELETE FROM notes_fts WHERE note_id IN (${placeholders})`, ...noteIds);
     await db.runAsync(`DELETE FROM notes WHERE id IN (${placeholders})`, ...noteIds);
   });
+  for (const nid of noteIds) {
+    enqueueLocalSyncOp('note', nid, 'delete', { id: nid });
+  }
 }
 
 export async function emptyTrash(): Promise<void> {
@@ -1188,4 +1231,91 @@ export async function getFolderNoteCounts(): Promise<Record<string, number>> {
     out[r.folder_id] = r.cnt;
   }
   return out;
+}
+
+export async function recordNoteAccess(noteId: string): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    'UPDATE notes SET last_accessed_at = ? WHERE id = ?',
+    Date.now(),
+    noteId,
+  );
+}
+
+export async function updateNotesManualOrder(orderedIds: string[]): Promise<void> {
+  if (orderedIds.length === 0) return;
+  const db = await getDatabase();
+  await db.withTransactionAsync(async () => {
+    for (let i = 0; i < orderedIds.length; i++) {
+      await db.runAsync(
+        'UPDATE notes SET sort_order = ? WHERE id = ?',
+        i,
+        orderedIds[i],
+      );
+    }
+  });
+}
+
+export async function updateNotePriority(
+  noteId: string,
+  priority: 'low' | 'medium' | 'high' | 'urgent',
+): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    'UPDATE notes SET priority = ?, updated_at = ?, revision = COALESCE(revision, 1) + 1 WHERE id = ?',
+    priority,
+    Date.now(),
+    noteId,
+  );
+}
+
+export async function saveNoteRevision(params: {
+  noteId: string;
+  title: string;
+  document: RichDocument;
+  revision: number;
+  reason?: 'manual' | 'autosave' | 'conflict' | 'restore';
+  deviceId?: string;
+}): Promise<void> {
+  const db = await getDatabase();
+  const id = createId('rev');
+  const now = Date.now();
+  await db.runAsync(
+    `INSERT INTO note_revisions (id, note_id, title, document_json, revision, reason, device_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    params.noteId,
+    params.title,
+    JSON.stringify(params.document),
+    params.revision,
+    params.reason ?? 'autosave',
+    params.deviceId ?? 'local',
+    now,
+  );
+  // Keep latest 25 revisions per note to bound storage cleanly
+  await db.runAsync(
+    `DELETE FROM note_revisions
+     WHERE note_id = ? AND id NOT IN (
+       SELECT id FROM note_revisions WHERE note_id = ? ORDER BY created_at DESC LIMIT 25
+     )`,
+    params.noteId,
+    params.noteId,
+  );
+}
+
+export async function listNoteRevisions(noteId: string) {
+  const db = await getDatabase();
+  return db.getAllAsync<{
+    id: string;
+    note_id: string;
+    title: string;
+    document_json: string;
+    revision: number;
+    reason: 'manual' | 'autosave' | 'conflict' | 'restore';
+    device_id: string;
+    created_at: number;
+  }>(
+    'SELECT * FROM note_revisions WHERE note_id = ? ORDER BY created_at DESC LIMIT 25',
+    noteId,
+  );
 }

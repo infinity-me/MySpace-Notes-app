@@ -1,6 +1,17 @@
 import { NativeModules, Platform } from 'react-native';
 
-export type CloudSyncMode = 'off' | 'manual' | 'daily' | 'weekly';
+export type CloudSyncMode =
+  | 'off'
+  | 'manual'
+  | 'launch'
+  | 'resume'
+  | 'on_change'
+  | '15m'
+  | '1h'
+  | '6h'
+  | '12h'
+  | 'daily'
+  | 'weekly';
 
 export interface SyncStatusReport {
   status: 'idle' | 'syncing' | 'succeeded' | 'failed';
@@ -17,6 +28,14 @@ interface MySpaceSyncNative {
     chargingOnly: boolean,
     endpointUrl: string,
   ) => Promise<boolean>;
+  setDriveCredentials?: (
+    clientId: string,
+    accessToken: string,
+    refreshToken: string,
+    expiresAtMs: number,
+  ) => Promise<boolean>;
+  clearDriveCredentials?: () => Promise<boolean>;
+  triggerOneTimeSync?: () => Promise<boolean>;
   recordSyncOutcome?: (
     status: string,
     lastSuccessAt: number,
@@ -36,6 +55,39 @@ interface MySpaceSyncNative {
 function getNativeSync(): MySpaceSyncNative | null {
   if (Platform?.OS !== 'android') return null;
   return (NativeModules as { MySpaceSync?: MySpaceSyncNative } | undefined)?.MySpaceSync ?? null;
+}
+
+export async function syncDriveCredsToNative(params: {
+  clientId: string;
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+}): Promise<void> {
+  const mod = getNativeSync();
+  if (!mod?.setDriveCredentials) return;
+  await mod
+    .setDriveCredentials(
+      params.clientId,
+      params.accessToken,
+      params.refreshToken ?? '',
+      params.expiresAt,
+    )
+    .catch(() => {});
+}
+
+export async function clearNativeDriveCreds(): Promise<void> {
+  const mod = getNativeSync();
+  await mod?.clearDriveCredentials?.().catch(() => {});
+}
+
+export async function triggerNativeOneTimeSync(): Promise<boolean> {
+  const mod = getNativeSync();
+  if (!mod?.triggerOneTimeSync) return false;
+  try {
+    return await mod.triggerOneTimeSync();
+  } catch {
+    return false;
+  }
 }
 
 export async function updateCloudSyncSchedule(opts: {

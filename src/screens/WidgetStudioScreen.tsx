@@ -238,6 +238,66 @@ export function WidgetStudioScreen() {
             </Text>
           </View>
         )}
+
+        {cfg.kind === 'recent_notes' && (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: fg, fontWeight: '700', fontSize }}>Recent Notes</Text>
+            {(snapshot?.recentNotes.length ?? 0) === 0 ? (
+              <Text style={{ color: `${fg}99`, fontSize: fontSize - 1 }}>No unlocked notes yet</Text>
+            ) : (
+              snapshot?.recentNotes.slice(0, 3).map((n) => (
+                <Text key={n.id} style={{ color: `${fg}CC`, fontSize: fontSize - 1 }} numberOfLines={1}>
+                  • {n.title}
+                </Text>
+              ))
+            )}
+          </View>
+        )}
+
+        {cfg.kind === 'minimal_actions' && (
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            {['+ Note', 'Audio', 'Voice', 'Link'].map((lbl) => (
+              <View
+                key={lbl}
+                style={{
+                  flex: 1,
+                  paddingVertical: 7,
+                  borderRadius: 10,
+                  backgroundColor: `${fg}12`,
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ color: fg, fontSize: fontSize - 1, fontWeight: '700' }}>{lbl}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {cfg.kind === 'audio_capture' && (
+          <View>
+            <Text style={{ color: fg, fontWeight: '700', fontSize: fontSize + 1 }}>Voice Memo</Text>
+            <Text style={{ color: `${fg}CC`, fontSize, marginTop: 4 }}>
+              Tap to start recording immediately offline.
+            </Text>
+          </View>
+        )}
+
+        {cfg.kind === 'saved_links' && (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: fg, fontWeight: '700', fontSize }}>Saved Links</Text>
+            {(snapshot?.savedLinks.length ?? 0) === 0 ? (
+              <Text style={{ color: `${fg}99`, fontSize: fontSize - 1 }}>
+                Tap to bookmark articles & resources offline
+              </Text>
+            ) : (
+              snapshot?.savedLinks.slice(0, 3).map((l) => (
+                <Text key={l.id} style={{ color: `${fg}CC`, fontSize: fontSize - 1 }} numberOfLines={1}>
+                  • {l.title} ({l.domain})
+                </Text>
+              ))
+            )}
+          </View>
+        )}
       </View>
     );
   };
@@ -452,6 +512,63 @@ export function WidgetStudioScreen() {
                   trackColor={{ true: tokens.accent }}
                 />
               </View>
+
+              {activeConfig.kind === 'quick_add' && (
+                <>
+                  <Text style={[styles.subLabel, { color: tokens.textSecondary }]}>
+                    Visible Quick Capture Shortcuts
+                  </Text>
+                  <View style={styles.chipRow}>
+                    {(
+                      [
+                        ['note', 'Note'],
+                        ['journal', 'Journal'],
+                        ['memory', 'Memory'],
+                        ['checklist', 'Checklist'],
+                        ['audio', 'Audio'],
+                        ['voice', 'Voice'],
+                        ['link', 'Link'],
+                      ] as const
+                    ).map(([scKey, scLabel]) => {
+                      const list = activeConfig.visibleShortcuts ?? [
+                        'note',
+                        'journal',
+                        'memory',
+                        'checklist',
+                        'audio',
+                        'voice',
+                        'link',
+                      ];
+                      const active = list.includes(scKey);
+                      return (
+                        <Pressable
+                          key={scKey}
+                          onPress={() => {
+                            const next = active
+                              ? list.filter((x) => x !== scKey)
+                              : [...list, scKey];
+                            if (next.length > 0) updateConfig({ visibleShortcuts: next });
+                          }}
+                          style={[
+                            styles.pill,
+                            { backgroundColor: active ? tokens.accent : tokens.surfaceInset },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: active ? tokens.accentOnAccent : tokens.text,
+                              fontSize: 12,
+                              fontWeight: '600',
+                            }}
+                          >
+                            {scLabel}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
 
               {/* Content Binding Selector */}
               {activeConfig.kind === 'pinned_note' && (

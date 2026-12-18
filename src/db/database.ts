@@ -6,7 +6,20 @@ let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 interface Migration {
   version: number;
   name: string;
-  sql: string;
+  sql?: string;
+  run?: (db: SQLite.SQLiteDatabase) => Promise<void>;
+}
+
+async function addColumnIfMissing(
+  db: SQLite.SQLiteDatabase,
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  const cols = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
+  if (!cols.some((c) => c.name === column)) {
+    await db.execAsync(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }
 
 const MIGRATIONS: Migration[] = [
@@ -333,6 +346,194 @@ const MIGRATIONS: Migration[] = [
         ON birthdays (birth_date_iso);
     `,
   },
+  {
+    version: 5,
+    name: 'links_audio_events_checklists_v2',
+    run: async (db) => {
+      await addColumnIfMissing(db, 'notes', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
+      await addColumnIfMissing(db, 'notes', 'last_accessed_at', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'notes', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+
+      await addColumnIfMissing(db, 'note_links', 'favicon_url', 'TEXT');
+      await addColumnIfMissing(db, 'note_links', 'cached_thumb_uri', 'TEXT');
+      await addColumnIfMissing(db, 'note_links', 'personal_note', "TEXT NOT NULL DEFAULT ''");
+      await addColumnIfMissing(db, 'note_links', 'category_id', 'TEXT');
+      await addColumnIfMissing(db, 'note_links', 'collection_id', 'TEXT');
+      await addColumnIfMissing(db, 'note_links', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+      await addColumnIfMissing(db, 'note_links', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'note_links', 'is_favourite', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'note_links', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'note_links', 'is_hidden', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'note_links', 'is_locked', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'note_links', 'fetched_at', 'INTEGER');
+
+      await addColumnIfMissing(db, 'checklist_lists', 'description', "TEXT NOT NULL DEFAULT ''");
+      await addColumnIfMissing(db, 'checklist_lists', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+      await addColumnIfMissing(db, 'checklist_lists', 'due_date', 'TEXT');
+      await addColumnIfMissing(db, 'checklist_lists', 'is_favourite', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'checklist_lists', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+
+      await addColumnIfMissing(db, 'calendar_events', 'event_type', "TEXT NOT NULL DEFAULT 'general'");
+      await addColumnIfMissing(db, 'calendar_events', 'is_all_day', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'calendar_events', 'location', "TEXT NOT NULL DEFAULT ''");
+      await addColumnIfMissing(db, 'calendar_events', 'custom_icon', 'TEXT');
+      await addColumnIfMissing(db, 'calendar_events', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
+      await addColumnIfMissing(db, 'calendar_events', 'recurrence_interval', 'INTEGER NOT NULL DEFAULT 1');
+      await addColumnIfMissing(db, 'calendar_events', 'recurrence_weekdays_json', "TEXT NOT NULL DEFAULT '[]'");
+      await addColumnIfMissing(db, 'calendar_events', 'recurrence_end_iso', 'TEXT');
+      await addColumnIfMissing(db, 'calendar_events', 'completed_at', 'INTEGER');
+      await addColumnIfMissing(db, 'calendar_events', 'snoozed_until', 'INTEGER');
+
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS saved_links (
+          id TEXT PRIMARY KEY NOT NULL,
+          url TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          personal_note TEXT NOT NULL DEFAULT '',
+          image_url TEXT,
+          cached_thumb_uri TEXT,
+          favicon_url TEXT,
+          category_id TEXT,
+          collection_id TEXT,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          is_pinned INTEGER NOT NULL DEFAULT 0,
+          is_favourite INTEGER NOT NULL DEFAULT 0,
+          is_archived INTEGER NOT NULL DEFAULT 0,
+          is_hidden INTEGER NOT NULL DEFAULT 0,
+          is_locked INTEGER NOT NULL DEFAULT 0,
+          is_deleted INTEGER NOT NULL DEFAULT 0,
+          fetched_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_saved_links_updated
+          ON saved_links (is_deleted, is_archived, is_pinned DESC, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS audio_notes (
+          id TEXT PRIMARY KEY NOT NULL,
+          title TEXT NOT NULL,
+          audio_uri TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          waveform_json TEXT NOT NULL DEFAULT '[]',
+          transcript TEXT NOT NULL DEFAULT '',
+          linked_note_id TEXT,
+          folder_id TEXT,
+          category_id TEXT,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          is_pinned INTEGER NOT NULL DEFAULT 0,
+          is_favourite INTEGER NOT NULL DEFAULT 0,
+          is_archived INTEGER NOT NULL DEFAULT 0,
+          is_hidden INTEGER NOT NULL DEFAULT 0,
+          is_locked INTEGER NOT NULL DEFAULT 0,
+          is_deleted INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audio_notes_updated
+          ON audio_notes (is_deleted, is_archived, is_pinned DESC, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_notes_sort_order
+          ON notes (is_deleted, is_archived, sort_order ASC, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_notes_created
+          ON notes (is_deleted, is_archived, created_at DESC);
+      `);
+    },
+  },
+  {
+    version: 6,
+    name: 'sync_engine_revisions_and_studio_v2',
+    run: async (db) => {
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS note_revisions (
+          id TEXT PRIMARY KEY NOT NULL,
+          note_id TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          document_json TEXT NOT NULL DEFAULT '{}',
+          revision INTEGER NOT NULL DEFAULT 1,
+          reason TEXT NOT NULL DEFAULT 'autosave',
+          device_id TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_note_revisions_note
+          ON note_revisions (note_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS sync_ops (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          op_id TEXT NOT NULL UNIQUE,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          op_type TEXT NOT NULL,
+          device_id TEXT NOT NULL,
+          hlc TEXT NOT NULL,
+          revision INTEGER NOT NULL DEFAULT 1,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          schema_version INTEGER NOT NULL DEFAULT 2,
+          created_at INTEGER NOT NULL,
+          synced_drive INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc ON sync_ops (hlc);
+        CREATE INDEX IF NOT EXISTS idx_sync_ops_entity ON sync_ops (entity_type, entity_id);
+
+        CREATE TABLE IF NOT EXISTS sync_tombstones (
+          entity_key TEXT PRIMARY KEY NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          deleted_at INTEGER NOT NULL,
+          hlc TEXT NOT NULL,
+          device_id TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_cursors (
+          cursor_key TEXT PRIMARY KEY NOT NULL,
+          last_hlc TEXT NOT NULL DEFAULT '',
+          last_seq INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS paired_devices (
+          device_id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          platform TEXT NOT NULL,
+          public_key_b64 TEXT NOT NULL,
+          verify_code TEXT NOT NULL DEFAULT '',
+          host TEXT NOT NULL DEFAULT '',
+          port INTEGER NOT NULL DEFAULT 0,
+          last_sync_at INTEGER,
+          trusted INTEGER NOT NULL DEFAULT 1,
+          revoked_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS attachment_blobs (
+          hash_sha256 TEXT PRIMARY KEY NOT NULL,
+          local_uri TEXT NOT NULL DEFAULT '',
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          downloaded INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS studio_profiles (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          preset_id TEXT NOT NULL DEFAULT 'classic',
+          config_json TEXT NOT NULL DEFAULT '{}',
+          is_active INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
@@ -357,9 +558,13 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
   for (const m of MIGRATIONS) {
     if (!applied.has(m.version)) {
       await db.withTransactionAsync(async () => {
-        await db.execAsync(m.sql);
+        if (m.run) {
+          await m.run(db);
+        } else if (m.sql) {
+          await db.execAsync(m.sql);
+        }
         await db.runAsync(
-          'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+          'INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
           m.version,
           m.name,
           Date.now(),

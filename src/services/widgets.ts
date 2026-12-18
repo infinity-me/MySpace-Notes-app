@@ -1,13 +1,15 @@
 import { NativeModules, Platform } from 'react-native';
 import { queryNoteListItems } from '../db/notesRepo';
-import { listChecklists } from '../db/checklistsRepo';
+import { listChecklists, toggleChecklistItem } from '../db/checklistsRepo';
 import { listStickyNotes } from '../db/stickiesRepo';
 import { getUpcomingEvents } from '../db/calendarRepo';
+import { listSavedLinks } from '../db/linksRepo';
 import { loadWidgetConfigs } from '../db/settingsRepo';
 import { WidgetConfig } from '../types/models';
 
 interface VellumWidgetBridgeNative {
   updateWidgetSnapshot(snapshotJson: string): Promise<void>;
+  consumePendingChecklistToggles?: () => Promise<string>;
   refreshAllWidgets(): Promise<void>;
 }
 
@@ -24,6 +26,11 @@ export interface SanitizedWidgetPayload {
     isProtected: boolean;
     colorHex: string | null;
   } | null;
+  recentNotes: Array<{
+    id: string;
+    title: string;
+    updatedAt: number;
+  }>;
   stickyNote: {
     id: string;
     title: string;
@@ -35,7 +42,7 @@ export interface SanitizedWidgetPayload {
     title: string;
     done: number;
     total: number;
-    items: Array<{ text: string; done: boolean }>;
+    items: Array<{ id: string; text: string; done: boolean }>;
   } | null;
   upcomingEvents: Array<{
     id: string;
@@ -43,6 +50,12 @@ export interface SanitizedWidgetPayload {
     dateISO: string;
     timeStart: string | null;
     colorHex: string;
+  }>;
+  savedLinks: Array<{
+    id: string;
+    title: string;
+    domain: string;
+    url: string;
   }>;
   dailyJournalPrompt: string;
 }
@@ -54,20 +67,55 @@ const DAILY_PROMPTS = [
   'What gave your energy a lift today?',
 ];
 
+/**
+ * Reconciles direct interactive checklist toggles performed on the Android Home Screen widget
+ * back into the local SQLite database.
+ */
+export async function reconcileWidgetChecklistToggles(): Promise<number> {
+  if (Platform.OS !== 'android' || !WidgetBridge?.consumePendingChecklistToggles) return 0;
+  try {
+    const raw = await WidgetBridge.consumePendingChecklistToggles();
+    const list = JSON.parse(raw) as Array<{ listId?: string; itemId?: string }>;
+    if (!Array.isArray(list) || list.length === 0) return 0;
+    const checklists = await listChecklists();
+    const itemLookup = new Map<string, { listId: string; completed: boolean }>();
+    for (const cl of checklists) {
+      for (const it of cl.items) {
+        itemLookup.set(it.id, { listId: cl.id, completed: it.completed });
+      }
+    }
+    let count = 0;
+    for (const entry of list) {
+      if (!entry.itemId) continue;
+      const found = itemLookup.get(entry.itemId);
+      if (found) {
+        const nextVal = !found.completed;
+        found.completed = nextVal;
+        await toggleChecklistItem(entry.itemId, entry.listId ?? found.listId, nextVal);
+        count++;
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
 export async function buildSanitizedWidgetSnapshot(): Promise<SanitizedWidgetPayload> {
-  const [configs, pinnedNotes, allNotes, checklists, stickies, events] =
+  const [configs, pinnedNotes, allNotes, checklists, stickies, events, savedLinksRaw] =
     await Promise.all([
       loadWidgetConfigs(),
       queryNoteListItems({ smartView: 'pinned', limit: 10 }),
-      queryNoteListItems({ smartView: 'all', limit: 20 }),
+      queryNoteListItems({ smartView: 'all', limit: 25 }),
       listChecklists(),
       listStickyNotes(),
       getUpcomingEvents(7, 4),
+      listSavedLinks({ filter: 'all' }).catch(() => []),
     ]);
 
   const pinnedCfg = configs.find((c) => c.kind === 'pinned_note');
   const candidateNotes = [...pinnedNotes, ...allNotes];
-  let chosenNote = pinnedCfg?.boundItemId
+  const chosenNote = pinnedCfg?.boundItemId
     ? candidateNotes.find((n) => n.id === pinnedCfg.boundItemId)
     : pinnedNotes[0] ?? allNotes[0];
 
@@ -96,6 +144,25 @@ export async function buildSanitizedWidgetSnapshot(): Promise<SanitizedWidgetPay
     }
   }
 
+  const unlockedRecent = allNotes
+    .filter((n) => !n.isLocked && !n.isHidden && !n.isDeleted && !n.isArchived)
+    .slice(0, 4)
+    .map((n) => ({
+      id: n.id,
+      title: n.title || 'Untitled Note',
+      updatedAt: n.updatedAt,
+    }));
+
+  const unlockedLinks = savedLinksRaw
+    .filter((l) => !l.isLocked && !l.isHidden && !l.isDeleted && !l.isArchived)
+    .slice(0, 4)
+    .map((l) => ({
+      id: l.id,
+      title: l.title || l.domain,
+      domain: l.domain,
+      url: l.url,
+    }));
+
   const stickyCfg = configs.find((c) => c.kind === 'sticky_notes');
   const chosenSticky = stickyCfg?.boundItemId
     ? stickies.find((s) => s.id === stickyCfg.boundItemId)
@@ -113,6 +180,7 @@ export async function buildSanitizedWidgetSnapshot(): Promise<SanitizedWidgetPay
     updatedAt: Date.now(),
     configs,
     pinnedNote: pinnedPayload,
+    recentNotes: unlockedRecent,
     stickyNote: chosenSticky
       ? {
           id: chosenSticky.id,
@@ -133,6 +201,7 @@ export async function buildSanitizedWidgetSnapshot(): Promise<SanitizedWidgetPay
           done: chosenChk.items.filter((i) => i.completed).length,
           total: chosenChk.items.length,
           items: chosenChk.items.slice(0, 4).map((i) => ({
+            id: i.id,
             text: i.text,
             done: i.completed,
           })),
@@ -145,18 +214,20 @@ export async function buildSanitizedWidgetSnapshot(): Promise<SanitizedWidgetPay
       timeStart: e.timeStart,
       colorHex: e.colorHex,
     })),
+    savedLinks: unlockedLinks,
     dailyJournalPrompt: prompt,
   };
 }
 
 export async function syncNativeWidgets(): Promise<void> {
   try {
+    await reconcileWidgetChecklistToggles();
     const snapshot = await buildSanitizedWidgetSnapshot();
     if (WidgetBridge && (Platform.OS === 'android' || Platform.OS === 'ios')) {
       await WidgetBridge.updateWidgetSnapshot(JSON.stringify(snapshot));
       await WidgetBridge.refreshAllWidgets();
     }
   } catch {
-    // Non-fatal in Expo Go / environments without compiled native widget bridge
+    // Non-fatal in environments without compiled native widget bridge
   }
 }

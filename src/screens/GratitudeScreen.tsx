@@ -19,6 +19,7 @@ import {
   Calendar,
   Edit3,
   Heart,
+  Mic,
   Plus,
   Search,
   Sparkles,
@@ -39,6 +40,7 @@ import { recordRecentSection } from '../db/settingsRepo';
 import { formatFullDateISO, toDateISO } from '../utils/date';
 import { MorphSurface } from '../components/common/MorphSurface';
 import { EmptyState } from '../components/common/EmptyState';
+import { VoiceTypingModal } from '../components/common/VoiceTypingModal';
 
 const GRATITUDE_CATEGORIES = ['Daily', 'People', 'Health', 'Moments', 'Work'];
 const GRATITUDE_MOODS: { key: MoodType; label: string }[] = [
@@ -64,6 +66,7 @@ export function GratitudeScreen() {
   const [saving, setSaving] = useState(false);
 
   const [editing, setEditing] = useState<GratitudeEntry | null>(null);
+  const [voiceOpen, setVoiceOpen] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -185,11 +188,19 @@ export function GratitudeScreen() {
           >
             {/* Composer */}
             <MorphSurface variant="elevated" style={styles.composerCard}>
-              <View style={styles.composerHeader}>
-                <Sparkles size={15} color={tokens.accent} />
-                <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 14.5 }}>
-                  I am grateful for…
-                </Text>
+              <View style={[styles.composerHeader, { justifyContent: 'space-between' }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Sparkles size={15} color={tokens.accent} />
+                  <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 14.5 }}>
+                    I am grateful for…
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() => setVoiceOpen(true)}
+                  style={{ paddingHorizontal: 8, paddingVertical: 5, borderRadius: 8, backgroundColor: tokens.accentSoft }}
+                >
+                  <Mic size={15} color={tokens.accent} />
+                </Pressable>
               </View>
 
               <TextInput
@@ -437,6 +448,15 @@ export function GratitudeScreen() {
             </KeyboardAvoidingView>
           )}
         </Modal>
+
+        <VoiceTypingModal
+          visible={voiceOpen}
+          title="Gratitude Voice Entry"
+          onClose={() => setVoiceOpen(false)}
+          onInsertText={(text) =>
+            setContent((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text))
+          }
+        />
       </SafeAreaView>
     </LinearGradient>
   );

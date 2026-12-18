@@ -40,3 +40,5 @@ yarn-error.*
 /ios
 /android
 /.b
+desktop/release/
+website/.vercel/

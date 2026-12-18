@@ -22,6 +22,7 @@ import {
   CheckSquare,
   LayoutGrid,
   Maximize2,
+  Mic,
   Minimize2,
   Move,
   Pin,
@@ -38,6 +39,7 @@ import { STICKY_COLORS } from '../theme/tokens';
 import { createId } from '../utils/id';
 import { MorphSurface } from '../components/common/MorphSurface';
 import { EmptyState } from '../components/common/EmptyState';
+import { VoiceTypingModal } from '../components/common/VoiceTypingModal';
 
 function DraggableStickyTile({
   sticky,
@@ -177,6 +179,7 @@ export function StickyNotesScreen() {
   const [boardMode, setBoardMode] = useState(true);
   const [editing, setEditing] = useState<StickyNote | null>(null);
   const [newRowText, setNewRowText] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
 
   const load = useCallback(async () => {
     setStickies(await listStickyNotes());
@@ -438,14 +441,22 @@ export function StickyNotesScreen() {
                       </View>
                     </View>
                   ) : (
-                    <TextInput
-                      value={editing.content}
-                      onChangeText={(c) => setEditing({ ...editing, content: c })}
-                      placeholder="Write a quick note…"
-                      placeholderTextColor="#5C5646"
-                      multiline
-                      style={styles.editBody}
-                    />
+                    <View style={{ flexDirection: 'row', gap: 8, alignItems: 'flex-start' }}>
+                      <TextInput
+                        value={editing.content}
+                        onChangeText={(c) => setEditing({ ...editing, content: c })}
+                        placeholder="Write a quick note…"
+                        placeholderTextColor="#5C5646"
+                        multiline
+                        style={[styles.editBody, { flex: 1 }]}
+                      />
+                      <Pressable
+                        onPress={() => setVoiceOpen(true)}
+                        style={{ padding: 8, borderRadius: 10, backgroundColor: 'rgba(0,0,0,0.08)' }}
+                      >
+                        <Mic size={16} color="#26231C" />
+                      </Pressable>
+                    </View>
                   )}
 
                   {/* Colors & Sizes */}
@@ -502,6 +513,21 @@ export function StickyNotesScreen() {
             </KeyboardAvoidingView>
           )}
         </Modal>
+
+        <VoiceTypingModal
+          visible={voiceOpen}
+          title="Sticky Note Voice Typing"
+          onClose={() => setVoiceOpen(false)}
+          onInsertText={(text) => {
+            if (!editing) return;
+            setEditing({
+              ...editing,
+              content: editing.content.trim()
+                ? `${editing.content.trimEnd()} ${text}`
+                : text,
+            });
+          }}
+        />
       </SafeAreaView>
     </LinearGradient>
   );

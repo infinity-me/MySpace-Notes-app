@@ -71,6 +71,7 @@ import {
   lockOrUnlockNote,
   permanentlyDeleteNotes,
   queryNoteListItems,
+  updateNotesManualOrder,
 } from '../db/notesRepo';
 import {
   createCollection,
@@ -92,6 +93,7 @@ import { NoteCard } from '../components/notes/NoteCard';
 import { NoteActionSheet } from '../components/notes/NoteActionSheet';
 import { formatFullDateISO, toDateISO } from '../utils/date';
 import { NOTE_PASTEL_COLORS } from '../theme/tokens';
+import { useResponsiveLayout } from '../theme/responsive';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -160,14 +162,18 @@ const PREVIEW_OPTIONS: Array<{ key: PreviewMode; label: string }> = [
 
 const SORT_OPTIONS: Array<{ key: SortOrder; label: string }> = [
   { key: 'pinned_first', label: 'Pinned First' },
-  { key: 'updated_desc', label: 'Recently Modified' },
-  { key: 'created_desc', label: 'Recently Created' },
-  { key: 'created_asc', label: 'Oldest First' },
-  { key: 'alpha_asc', label: 'Alphabetical A–Z' },
-  { key: 'alpha_desc', label: 'Alphabetical Z–A' },
-  { key: 'color', label: 'By Colour' },
-  { key: 'category', label: 'By Category' },
-  { key: 'custom_order', label: 'Custom Order' },
+  { key: 'updated_desc', label: 'Modified (Newest)' },
+  { key: 'updated_asc', label: 'Modified (Oldest)' },
+  { key: 'created_desc', label: 'Created (Newest)' },
+  { key: 'created_asc', label: 'Created (Oldest)' },
+  { key: 'alpha_asc', label: 'Title A–Z' },
+  { key: 'alpha_desc', label: 'Title Z–A' },
+  { key: 'custom_order', label: 'Manual Order' },
+  { key: 'color', label: 'Colour' },
+  { key: 'category', label: 'Category' },
+  { key: 'priority', label: 'Priority' },
+  { key: 'kind', label: 'Note Type' },
+  { key: 'recent_accessed', label: 'Recently Accessed' },
 ];
 
 export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boolean }) {
@@ -177,6 +183,7 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'NotesFilterView'>>();
   const { width } = useWindowDimensions();
+  const responsive = useResponsiveLayout();
 
   const initialSmart = isFilterScreen ? route.params?.smartView ?? 'all' : 'all';
   const [smartView, setSmartView] = useState<SmartViewKey>(initialSmart);
@@ -228,6 +235,11 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
   const [renameFolderDraft, setRenameFolderDraft] = useState('');
   const [newCollectionName, setNewCollectionName] = useState('');
 
+  const effectiveSortOrder: SortOrder =
+    folderId && settings.folderSortOverrides?.[folderId]
+      ? settings.folderSortOverrides[folderId]
+      : settings.notesSortBy;
+
   const isRootNotesView =
     smartView === 'all' &&
     !folderId &&
@@ -252,7 +264,8 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
         tagId,
         collectionId,
         colorHex: colorFilter,
-        sortBy: settings.notesSortBy,
+        sortBy: effectiveSortOrder,
+        pinnedFirst: settings.notesPinnedFirst ?? true,
         includeHidden: smartView === 'hidden',
         smartFilter: activeSmartCol?.filter,
       }),
@@ -281,7 +294,8 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
     tagId,
     collectionId,
     colorFilter,
-    settings.notesSortBy,
+    effectiveSortOrder,
+    settings.notesPinnedFirst,
     isPrivateUnlocked,
     activeSmartCol,
   ]);
@@ -375,12 +389,24 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
     (layout === 'custom' && settings.notesColumns > 1);
   const numColumns =
     layout === 'grid'
-      ? 2
+      ? responsive.listColumns(2)
       : layout === 'masonry'
-      ? 2
+      ? responsive.listColumns(2)
       : layout === 'custom'
-      ? settings.notesColumns
+      ? responsive.listColumns(settings.notesColumns)
       : 1;
+
+  const handleMoveNoteOrder = async (noteId: string, dir: -1 | 1) => {
+    const idx = notes.findIndex((n) => n.id === noteId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= notes.length) return;
+    const reordered = [...notes];
+    const [moved] = reordered.splice(idx, 1);
+    reordered.splice(target, 0, moved);
+    setNotes(reordered);
+    await updateNotesManualOrder(reordered.map((n) => n.id));
+    bumpNotes();
+  };
 
   const timelineRows: TimelineRow[] = useMemo(() => {
     if (layout !== 'timeline') return [];
@@ -963,6 +989,24 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                   onLongPress={handleNoteLongPress}
                   cardWidth={isGridOrMasonry ? undefined : cardWidth}
                 />
+                {effectiveSortOrder === 'custom_order' && !selectionMode && (
+                  <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 10, paddingTop: 4, paddingRight: 6 }}>
+                    <Pressable
+                      onPress={() => handleMoveNoteOrder(item.id, -1)}
+                      style={[styles.miniPill, { backgroundColor: tokens.surface }]}
+                    >
+                      <ArrowUp size={13} color={tokens.textSecondary} />
+                      <Text style={{ color: tokens.textSecondary, fontSize: 11, fontWeight: '600' }}>Up</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => handleMoveNoteOrder(item.id, 1)}
+                      style={[styles.miniPill, { backgroundColor: tokens.surface }]}
+                    >
+                      <ArrowDown size={13} color={tokens.textSecondary} />
+                      <Text style={{ color: tokens.textSecondary, fontSize: 11, fontWeight: '600' }}>Down</Text>
+                    </Pressable>
+                  </View>
+                )}
               </View>
             )}
           />
@@ -1428,14 +1472,56 @@ export function NotesScreen({ isFilterScreen = false }: { isFilterScreen?: boole
                     </Pressable>
                   )}
 
-                  <Text style={[styles.groupLabel, { color: tokens.textSecondary }]}>SORT BY</Text>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 8 }}>
+                    <Text style={[styles.groupLabel, { color: tokens.textSecondary, marginTop: 0, marginBottom: 0 }]}>
+                      {folderId ? 'FOLDER SORT ORDER' : 'SORT BY'}
+                    </Text>
+                    <Pressable
+                      onPress={() =>
+                        updateSettings({ notesPinnedFirst: !(settings.notesPinnedFirst ?? true) })
+                      }
+                      style={[
+                        styles.miniPill,
+                        {
+                          backgroundColor:
+                            (settings.notesPinnedFirst ?? true)
+                              ? tokens.accentSoft
+                              : tokens.surfaceInset,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            (settings.notesPinnedFirst ?? true)
+                              ? tokens.accent
+                              : tokens.textMuted,
+                          fontSize: 11,
+                          fontWeight: '700',
+                        }}
+                      >
+                        Pinned First: {(settings.notesPinnedFirst ?? true) ? 'On' : 'Off'}
+                      </Text>
+                    </Pressable>
+                  </View>
                   <View style={styles.wrapRow}>
                     {SORT_OPTIONS.map((o) => {
-                      const active = settings.notesSortBy === o.key;
+                      const active = effectiveSortOrder === o.key;
                       return (
                         <Pressable
                           key={o.key}
-                          onPress={() => updateSettings({ notesSortBy: o.key })}
+                          onPress={() => {
+                            if (folderId) {
+                              updateSettings({
+                                folderSortOverrides: {
+                                  ...(settings.folderSortOverrides ?? {}),
+                                  [folderId]: o.key,
+                                },
+                              });
+                            } else {
+                              updateSettings({ notesSortBy: o.key });
+                            }
+                          }}
                           style={[
                             styles.optChip,
                             {

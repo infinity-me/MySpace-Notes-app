@@ -8,6 +8,7 @@ import {
   Tag,
 } from '../types/models';
 import { createId } from '../utils/id';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 export const DEFAULT_CATEGORIES: Category[] = [
   { id: 'cat_personal', name: 'Personal', icon: 'user', colorHex: '#6D68B5', isDefault: true, sortOrder: 1 },
@@ -176,6 +177,7 @@ export async function createFolder(input: {
     folder.createdAt,
     folder.updatedAt,
   );
+  enqueueLocalSyncOp('folder', folder.id, 'upsert', folder as unknown as Record<string, unknown>);
   return folder;
 }
 
@@ -254,6 +256,7 @@ export async function deleteFolder(id: string, targetFolderId: string | null = n
     await db.runAsync('UPDATE notes SET folder_id = ? WHERE folder_id = ?', safeTarget, id);
     await db.runAsync('DELETE FROM folders WHERE id = ?', id);
   });
+  enqueueLocalSyncOp('folder', id, 'delete', { id });
 }
 
 export async function listTags(): Promise<Tag[]> {

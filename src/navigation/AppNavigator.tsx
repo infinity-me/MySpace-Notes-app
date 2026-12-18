@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   createNavigationContainerRef,
   DarkTheme,
@@ -27,6 +27,7 @@ import {
   StickyNote,
 } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
+import { useResponsiveLayout } from '../theme/responsive';
 import { triggerHapticLight, triggerHapticSelection } from '../utils/haptics';
 import { PrimaryTabId } from '../types/models';
 import { MainTabParamList, RootStackParamList } from '../types/navigation';
@@ -39,6 +40,7 @@ import { NotesScreen } from '../screens/NotesScreen';
 import { CalendarScreen } from '../screens/CalendarScreen';
 import { VaultScreen } from '../screens/VaultScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
+import { SettingsCategoryScreen } from '../screens/SettingsCategoryScreen';
 import { NoteEditorScreen } from '../screens/NoteEditorScreen';
 import { SearchScreen } from '../screens/SearchScreen';
 import { ChecklistsScreen } from '../screens/ChecklistsScreen';
@@ -47,6 +49,10 @@ import { JournalMemoriesScreen } from '../screens/JournalMemoriesScreen';
 import { GratitudeScreen } from '../screens/GratitudeScreen';
 import { WidgetStudioScreen } from '../screens/WidgetStudioScreen';
 import { BirthdaysScreen } from '../screens/BirthdaysScreen';
+import { LinksScreen } from '../screens/LinksScreen';
+import { AudioNotesScreen } from '../screens/AudioNotesScreen';
+import { StudioScreen } from '../screens/StudioScreen';
+import { SyncCentreScreen } from '../screens/SyncCentreScreen';
 
 export const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
@@ -143,10 +149,98 @@ function CustomBottomTabBar({
   );
 }
 
+function AdaptiveTabBar(
+  props: BottomTabBarProps & { onOpenQuickCreate: () => void },
+) {
+  const { useNavRail } = useResponsiveLayout();
+  if (useNavRail) {
+    return null; // Rendered as docked side Navigation Rail inside MainTabs
+  }
+  return <CustomBottomTabBar {...props} />;
+}
+
+function TabletNavigationRail({
+  tabs,
+  activeRoute,
+  onSelectTab,
+  onOpenQuickCreate,
+}: {
+  tabs: PrimaryTabId[];
+  activeRoute: string;
+  onSelectTab: (tab: PrimaryTabId) => void;
+  onOpenQuickCreate: () => void;
+}) {
+  const { tokens } = useTheme();
+  const insets = useSafeAreaInsets();
+  return (
+    <View
+      style={{
+        width: 82,
+        paddingTop: Math.max(insets.top, 16),
+        paddingBottom: Math.max(insets.bottom, 16),
+        paddingHorizontal: 8,
+        backgroundColor: tokens.surface,
+        borderRightWidth: StyleSheet.hairlineWidth,
+        borderRightColor: tokens.border,
+        alignItems: 'center',
+        justifyContent: 'space-between',
+      }}
+    >
+      <View style={{ alignItems: 'center', gap: 10, width: '100%' }}>
+        <Pressable
+          onPress={() => {
+            triggerHapticLight();
+            onOpenQuickCreate();
+          }}
+          style={[styles.fabBtn, { backgroundColor: tokens.accent, marginLeft: 0, marginBottom: 6 }]}
+        >
+          <Plus size={20} color={tokens.accentOnAccent} />
+        </Pressable>
+        {tabs.map((tabId) => {
+          const meta = TAB_META[tabId] ?? TAB_META.Home;
+          const Icon = meta.Icon;
+          const focused = activeRoute === tabId;
+          return (
+            <Pressable
+              key={tabId}
+              onPress={() => {
+                triggerHapticSelection();
+                onSelectTab(tabId);
+              }}
+              style={{
+                width: '100%',
+                alignItems: 'center',
+                paddingVertical: 10,
+                borderRadius: 14,
+                backgroundColor: focused ? tokens.accentSoft : 'transparent',
+                gap: 3,
+              }}
+            >
+              <Icon size={20} color={focused ? tokens.accent : tokens.textMuted} />
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  color: focused ? tokens.accent : tokens.textMuted,
+                  fontWeight: focused ? '700' : '500',
+                }}
+                numberOfLines={1}
+              >
+                {meta.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
 function MainTabs() {
   const { settings } = useTheme();
+  const { useNavRail } = useResponsiveLayout();
   const stackNav = useNavigation<any>();
   const [quickOpen, setQuickOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>('Home');
 
   const visibleTabs =
     settings.primaryTabs.length > 0
@@ -174,10 +268,7 @@ function MainTabs() {
         stackNav.navigate('NoteEditor', { initialKind: 'story' });
         break;
       case 'audio':
-        stackNav.navigate('NoteEditor', {
-          initialKind: 'audio',
-          openAudioRecorder: true,
-        });
+        stackNav.navigate('AudioNotes', { startRecording: true });
         break;
       case 'document':
         stackNav.navigate('NoteEditor', {
@@ -186,7 +277,7 @@ function MainTabs() {
         });
         break;
       case 'checklist':
-        stackNav.navigate('Checklists', {});
+        stackNav.navigate('Checklists', { createNew: true });
         break;
       case 'sticky':
         stackNav.navigate('StickyNotes');
@@ -198,16 +289,36 @@ function MainTabs() {
   };
 
   return (
-    <>
-      <Tab.Navigator
-        screenOptions={{ headerShown: false, lazy: true }}
-        tabBar={(props) => (
-          <CustomBottomTabBar
-            {...props}
-            onOpenQuickCreate={() => setQuickOpen(true)}
-          />
-        )}
-      >
+    <View style={{ flex: 1, flexDirection: useNavRail ? 'row' : 'column' }}>
+      {useNavRail && (
+        <TabletNavigationRail
+          tabs={visibleTabs}
+          activeRoute={activeTab}
+          onSelectTab={(t) => {
+            setActiveTab(t);
+            stackNav.navigate('MainTabs', { screen: t });
+          }}
+          onOpenQuickCreate={() => setQuickOpen(true)}
+        />
+      )}
+      <View style={{ flex: 1 }}>
+        <Tab.Navigator
+          screenOptions={{ headerShown: false, lazy: true }}
+          screenListeners={{
+            state: (e) => {
+              const st = (e.data as { state?: { index: number; routes: Array<{ name: string }> } })?.state;
+              if (st?.routes?.[st.index]?.name) {
+                setActiveTab(st.routes[st.index].name);
+              }
+            },
+          }}
+          tabBar={(props) => (
+            <AdaptiveTabBar
+              {...props}
+              onOpenQuickCreate={() => setQuickOpen(true)}
+            />
+          )}
+        >
         {visibleTabs.map((tabId) => {
           if (tabId === 'Home') {
             return (
@@ -253,7 +364,8 @@ function MainTabs() {
         onClose={() => setQuickOpen(false)}
         onSelect={handleQuickAction}
       />
-    </>
+      </View>
+    </View>
   );
 }
 
@@ -270,14 +382,46 @@ const LINKING: LinkingOptions<RootStackParamList> = {
           Settings: 'settings',
         },
       } as any,
-      NoteEditor: 'note',
+      NoteEditor: {
+        path: 'note/:noteId?',
+        parse: {
+          openVoiceTyping: (v: string) => v === '1' || v === 'true',
+          openAudioRecorder: (v: string) => v === '1' || v === 'true',
+          openAttachmentPicker: (v: string) => v === '1' || v === 'true',
+        },
+      },
       Search: 'search',
-      Checklists: 'checklists',
+      Checklists: {
+        path: 'checklists/:listId?',
+        parse: {
+          createNew: (v: string) => v === '1' || v === 'true',
+        },
+      },
       StickyNotes: 'stickies',
       JournalMemories: 'journal',
       Gratitude: 'gratitude',
       WidgetStudio: 'widgets',
-      Birthdays: 'birthdays',
+      Birthdays: {
+        path: 'birthdays',
+        parse: {
+          openComposer: (v: string) => v === '1' || v === 'true',
+        },
+      },
+      Links: {
+        path: 'links/:linkId?',
+        parse: {
+          openComposer: (v: string) => v === '1' || v === 'true',
+        },
+      },
+      AudioNotes: {
+        path: 'audio/:audioId?',
+        parse: {
+          startRecording: (v: string) => v === '1' || v === 'true',
+        },
+      },
+      Studio: 'studio',
+      SyncCentre: 'sync',
+      SettingsCategory: 'settings-category',
       NotesFilterView: 'notes-filter',
     },
   },
@@ -344,6 +488,17 @@ export function AppNavigator() {
     return () => sub.remove();
   }, []);
 
+  useEffect(() => {
+    const routePairLink = (url: string | null | undefined) => {
+      if (url && url.startsWith('myspace://pair') && navigationRef.isReady()) {
+        navigationRef.navigate('SyncCentre');
+      }
+    };
+    Linking.getInitialURL().then(routePairLink).catch(() => {});
+    const sub = Linking.addEventListener('url', ({ url }) => routePairLink(url));
+    return () => sub.remove();
+  }, []);
+
   const navTheme = tokens.isDark
     ? {
         ...DarkTheme,
@@ -385,6 +540,11 @@ export function AppNavigator() {
         <Stack.Screen name="Gratitude" component={GratitudeScreen} />
         <Stack.Screen name="WidgetStudio" component={WidgetStudioScreen} />
         <Stack.Screen name="Birthdays" component={BirthdaysScreen} />
+        <Stack.Screen name="Links" component={LinksScreen} />
+        <Stack.Screen name="AudioNotes" component={AudioNotesScreen} />
+        <Stack.Screen name="Studio" component={StudioScreen} />
+        <Stack.Screen name="SyncCentre" component={SyncCentreScreen} />
+        <Stack.Screen name="SettingsCategory" component={SettingsCategoryScreen} />
         <Stack.Screen name="NotesFilterView" component={NotesFilterScreenWrapper} />
       </Stack.Navigator>
     </NavigationContainer>

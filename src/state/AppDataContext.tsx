@@ -7,9 +7,10 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { AppState } from 'react-native';
 import { UndoAction } from '../types/models';
 import { cleanupLegacySampleData } from '../db/sampleData';
-import { syncNativeWidgets } from '../services/widgets';
+import { reconcileWidgetChecklistToggles, syncNativeWidgets } from '../services/widgets';
 import { reconcileAllNotifications } from '../services/notifications';
 import { FriendlyError, logSafeDevError, mapAppError } from '../utils/errors';
 
@@ -102,13 +103,24 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         logSafeDevError('startupCleanup', err);
       }
       if (mounted) {
+        await reconcileWidgetChecklistToggles().catch(() => 0);
         setDbReady(true);
         scheduleWidgetSync();
         reconcileAllNotifications().catch((err) => logSafeDevError('reconcileNotifications', err));
       }
     })();
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        reconcileWidgetChecklistToggles()
+          .then((changed) => {
+            if (changed > 0) setChecklistsRev((c) => c + 1);
+          })
+          .catch(() => {});
+      }
+    });
     return () => {
       mounted = false;
+      appSub.remove();
     };
   }, [scheduleWidgetSync]);
 

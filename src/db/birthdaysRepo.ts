@@ -2,6 +2,7 @@ import { getDatabase } from './database';
 import { BirthdayRecord } from '../types/models';
 import { createId } from '../utils/id';
 import { toDateISO } from '../utils/date';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 interface BirthdayRow {
   id: string;
@@ -228,6 +229,7 @@ export async function saveBirthday(input: {
     record.createdAt,
     record.updatedAt,
   );
+  enqueueLocalSyncOp('birthday', record.id, 'upsert', record as unknown as Record<string, unknown>);
   return record;
 }
 
@@ -246,4 +248,5 @@ export async function updateBirthdayNotificationIds(
 export async function deleteBirthday(id: string): Promise<void> {
   const db = await getDatabase();
   await db.runAsync('DELETE FROM birthdays WHERE id = ?', id);
+  enqueueLocalSyncOp('birthday', id, 'delete', { id });
 }

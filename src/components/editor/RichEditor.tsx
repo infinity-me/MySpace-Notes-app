@@ -29,6 +29,7 @@ import {
   Link2,
   List,
   ListOrdered,
+  Mic,
   Minus,
   Outdent,
   Palette,
@@ -49,7 +50,7 @@ import {
   RichBlockType,
   TextAlign,
 } from '../../types/models';
-import { blockPlainText, createBlock, isDoubleTapHit } from '../../utils/richText';
+import { blockPlainText, createBlock } from '../../utils/richText';
 import { resolveFontFamily } from '../../theme/tokens';
 import { useTheme } from '../../theme/ThemeContext';
 import { MorphSurface } from '../common/MorphSurface';
@@ -66,7 +67,7 @@ interface RichEditorProps {
   onRedo: () => void;
   accentColor: string;
   readOnly?: boolean;
-  onRequestEdit?: () => void;
+  onOpenVoiceTyping?: () => void;
 }
 
 const HIGHLIGHT_COLORS = [undefined, '#FFF3B0', '#D8F3DC', '#DCE8FF', '#FFD6E0', '#EADCF8'];
@@ -192,7 +193,7 @@ export function RichEditor({
   onRedo,
   accentColor,
   readOnly = false,
-  onRequestEdit,
+  onOpenVoiceTyping,
 }: RichEditorProps) {
   const { tokens } = useTheme();
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(
@@ -207,46 +208,13 @@ export function RichEditor({
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const inputRefs = useRef<Record<string, React.ComponentRef<typeof TextInput> | null>>({});
-  const lastReadTapRef = useRef<number>(0);
-  const pendingFocusIdRef = useRef<string | null>(null);
-
-  const handleReadTap = (targetId?: string) => {
-    const now = Date.now();
-    if (isDoubleTapHit(lastReadTapRef.current, now)) {
-      lastReadTapRef.current = 0;
-      pendingFocusIdRef.current = targetId ?? blocks[0]?.id ?? null;
-      onRequestEdit?.();
-    } else {
-      lastReadTapRef.current = now;
-    }
-  };
+  const lastFocusedRef = useRef<string | null>(blocks[0]?.id ?? null);
 
   useEffect(() => {
-    if (readOnly || !pendingFocusIdRef.current) return;
-    const req = pendingFocusIdRef.current;
-    pendingFocusIdRef.current = null;
-    if (req === '__TAIL__') {
-      const last = blocks[blocks.length - 1];
-      if (last && blockPlainText(last) === '' && last.type === 'paragraph') {
-        setFocusedBlockId(last.id);
-        setTimeout(() => {
-          inputRefs.current[last.id]?.focus();
-        }, 60);
-      } else {
-        const nb = createBlock('paragraph', '');
-        onChangeBlocks([...blocks, nb], false);
-        setTimeout(() => {
-          setFocusedBlockId(nb.id);
-          inputRefs.current[nb.id]?.focus();
-        }, 80);
-      }
-      return;
+    if (!readOnly && lastFocusedRef.current && focusedBlockId === null && blocks[0]?.id) {
+      setFocusedBlockId(blocks[0].id);
     }
-    setFocusedBlockId(req);
-    setTimeout(() => {
-      inputRefs.current[req]?.focus();
-    }, 60);
-  }, [readOnly, blocks, onChangeBlocks]);
+  }, [readOnly, blocks, focusedBlockId]);
 
   const activeBlock = useMemo(
     () => blocks.find((b) => b.id === focusedBlockId) ?? blocks[0],
@@ -599,6 +567,14 @@ export function RichEditor({
           <Pressable onPress={() => setLinkModalOpen(true)} style={styles.tbBtn}>
             <Link2 size={17} color={tokens.text} />
           </Pressable>
+          {onOpenVoiceTyping && (
+            <Pressable
+              onPress={onOpenVoiceTyping}
+              style={[styles.tbBtn, { backgroundColor: tokens.accentSoft }]}
+            >
+              <Mic size={17} color={accentColor} />
+            </Pressable>
+          )}
 
           <View style={[styles.tbSep, { backgroundColor: tokens.divider }]} />
 
@@ -791,9 +767,6 @@ export function RichEditor({
             return (
               <Pressable
                 key={block.id}
-                onPress={() => {
-                  if (readOnly) handleReadTap(blocks[0]?.id);
-                }}
                 onLongPress={() => {
                   if (!readOnly && blocks.length > 1) {
                     onChangeBlocks(
@@ -883,11 +856,9 @@ export function RichEditor({
             >
               {block.type === 'checklist' && (
                 <Pressable
+                  disabled={readOnly}
                   onPress={() => {
-                    if (readOnly) {
-                      handleReadTap(block.id);
-                      return;
-                    }
+                    if (readOnly) return;
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                     updateBlock(
                       block.id,
@@ -919,21 +890,20 @@ export function RichEditor({
 
               <View style={{ flex: 1 }}>
                 {readOnly ? (
-                  <Pressable onPress={() => handleReadTap(block.id)} style={{ flex: 1 }}>
-                    <Text
-                      style={[
-                        textStyle,
-                        plain === '' ? { color: `${baseTextColor}55` } : null,
-                      ]}
-                    >
-                      {hasInlineFormatting
-                        ? renderFormattedChildren(block, textStyle)
-                        : plain ||
-                          (blocks.length === 1
-                            ? 'Double-tap anywhere in text to write…'
-                            : ' ')}
-                    </Text>
-                  </Pressable>
+                  <Text
+                    selectable
+                    style={[
+                      textStyle,
+                      plain === '' ? { color: `${baseTextColor}55` } : null,
+                    ]}
+                  >
+                    {hasInlineFormatting
+                      ? renderFormattedChildren(block, textStyle)
+                      : plain ||
+                        (blocks.length === 1
+                          ? 'No note body yet. Tap Edit to write.'
+                          : ' ')}
+                  </Text>
                 ) : (
                   <TextInput
                     ref={(r) => {
@@ -995,27 +965,25 @@ export function RichEditor({
           );
         })}
 
-        {/* Easy tap area below last block: double-tap enters write mode from Read mode */}
-        <Pressable
-          onPress={() => {
-            if (readOnly) {
-              handleReadTap('__TAIL__');
-              return;
-            }
-            const last = blocks[blocks.length - 1];
-            if (last && blockPlainText(last) === '' && last.type === 'paragraph') {
-              inputRefs.current[last.id]?.focus();
-            } else {
-              const nb = createBlock('paragraph', '');
-              onChangeBlocks([...blocks, nb], false);
-              setTimeout(() => {
-                setFocusedBlockId(nb.id);
-                inputRefs.current[nb.id]?.focus();
-              }, 30);
-            }
-          }}
-          style={styles.tailTap}
-        />
+        {/* Easy tap area below last block in Edit mode to continue writing */}
+        {!readOnly && (
+          <Pressable
+            onPress={() => {
+              const last = blocks[blocks.length - 1];
+              if (last && blockPlainText(last) === '' && last.type === 'paragraph') {
+                inputRefs.current[last.id]?.focus();
+              } else {
+                const nb = createBlock('paragraph', '');
+                onChangeBlocks([...blocks, nb], false);
+                setTimeout(() => {
+                  setFocusedBlockId(nb.id);
+                  inputRefs.current[nb.id]?.focus();
+                }, 30);
+              }
+            }}
+            style={styles.tailTap}
+          />
+        )}
       </View>
 
       {/* Insert Hyperlink Modal */}

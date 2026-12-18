@@ -15,35 +15,47 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useNavigation, useRoute, RouteProp } from '@react-navigation/native';
+import { FlashList } from '@shopify/flash-list';
 import {
+  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Check,
   CheckSquare,
+  Heart,
+  Mic,
+  Pin,
   Plus,
+  Search,
   Trash2,
   X,
 } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
 import { useAppData } from '../state/AppDataContext';
-import { ChecklistItem, ChecklistList, PriorityLevel } from '../types/models';
+import { Category, ChecklistItem, ChecklistList, PriorityLevel } from '../types/models';
 import { RootStackParamList } from '../types/navigation';
 import {
   addChecklistItem,
+  ChecklistFilterMode,
+  ChecklistListSortMode,
   clearCompletedChecklistItems,
   createChecklistList,
   deleteChecklistItem,
   deleteChecklistList,
+  filterAndSortChecklistLists,
+  getChecklistCompletionPct,
   listChecklists,
   reorderChecklistItems,
   toggleChecklistItem,
   updateChecklistItem,
   updateChecklistList,
 } from '../db/checklistsRepo';
+import { listCategories } from '../db/foldersRepo';
 import { recordRecentSection } from '../db/settingsRepo';
 import { MorphSurface } from '../components/common/MorphSurface';
 import { EmptyState } from '../components/common/EmptyState';
+import { VoiceTypingModal } from '../components/common/VoiceTypingModal';
 
 const PRIORITY_META: Record<PriorityLevel, { label: string; color: string }> = {
   low: { label: 'Low', color: '#6E7781' },
@@ -61,24 +73,32 @@ export function ChecklistsScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'Checklists'>>();
 
   const [lists, setLists] = useState<ChecklistList[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [globalQuery, setGlobalQuery] = useState('');
+  const [listFilter, setListFilter] = useState<ChecklistFilterMode>('all');
+  const [listSortBy, setListSortBy] = useState<ChecklistListSortMode>('updated_desc');
+  const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
+  const [inListQuery, setInListQuery] = useState('');
   const [activeListId, setActiveListId] = useState<string | null>(
     route.params?.listId ?? null,
   );
   const [newItemText, setNewItemText] = useState('');
   const [newItemSection, setNewItemSection] = useState('General');
   const [newItemPriority, setNewItemPriority] = useState<PriorityLevel>('medium');
-  const [newListModal, setNewListModal] = useState(false);
+  const [newListModal, setNewListModal] = useState(Boolean(route.params?.createNew));
   const [newListTitle, setNewListTitle] = useState('');
+  const [newListDescription, setNewListDescription] = useState('');
+  const [newListTags, setNewListTags] = useState('');
+  const [newListCategoryId, setNewListCategoryId] = useState<string | null>(null);
   const [newListColor, setNewListColor] = useState(LIST_COLORS[0]);
   const [editingItem, setEditingItem] = useState<ChecklistItem | null>(null);
+  const [voiceTarget, setVoiceTarget] = useState<'item' | 'newListTitle' | 'editItem' | null>(null);
 
   const load = useCallback(async () => {
-    const all = await listChecklists();
+    const [all, cats] = await Promise.all([listChecklists(), listCategories()]);
     setLists(all);
-    if (all.length > 0 && (!activeListId || !all.some((l) => l.id === activeListId))) {
-      setActiveListId(all[0].id);
-    }
-  }, [activeListId]);
+    setCategories(cats);
+  }, []);
 
   useEffect(() => {
     load();
@@ -95,24 +115,66 @@ export function ChecklistsScreen() {
     }, [load]),
   );
 
+  const categoryNamesMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const c of categories) m[c.id] = c.name;
+    return m;
+  }, [categories]);
+
+  const filteredLists = useMemo(
+    () =>
+      filterAndSortChecklistLists(lists, {
+        query: globalQuery,
+        filter: listFilter,
+        categoryId: categoryFilter,
+        categoryNamesMap,
+        sortBy: listSortBy,
+      }),
+    [lists, globalQuery, listFilter, categoryFilter, categoryNamesMap, listSortBy],
+  );
+
   const activeList = useMemo(
-    () => lists.find((l) => l.id === activeListId) ?? lists[0] ?? null,
-    [lists, activeListId],
+    () =>
+      filteredLists.find((l) => l.id === activeListId) ??
+      lists.find((l) => l.id === activeListId) ??
+      filteredLists[0] ??
+      null,
+    [filteredLists, lists, activeListId],
   );
 
   const sortedItems = useMemo(() => {
     if (!activeList) return [];
-    const copy = [...activeList.items];
-    if (activeList.sortMode === 'alpha') {
-      return copy.sort((a, b) => a.text.localeCompare(b.text));
+    const q = inListQuery.trim().toLowerCase();
+    const copy = activeList.items.filter(
+      (it) =>
+        !q ||
+        it.text.toLowerCase().includes(q) ||
+        it.description.toLowerCase().includes(q) ||
+        it.section.toLowerCase().includes(q),
+    );
+    const prRank: Record<PriorityLevel, number> = { urgent: 0, high: 1, medium: 2, low: 3 };
+    switch (activeList.sortMode) {
+      case 'alpha':
+        return copy.sort((a, b) => a.text.localeCompare(b.text));
+      case 'completion':
+        return copy.sort((a, b) => Number(a.completed) - Number(b.completed));
+      case 'priority':
+        return copy.sort((a, b) => prRank[a.priority] - prRank[b.priority] || a.sortOrder - b.sortOrder);
+      case 'due_date':
+        return copy.sort((a, b) => (a.dueDate ?? '9999-99-99').localeCompare(b.dueDate ?? '9999-99-99'));
+      case 'created_desc':
+        return copy.sort((a, b) => b.createdAt - a.createdAt);
+      case 'manual':
+      default:
+        return copy.sort((a, b) => a.sortOrder - b.sortOrder);
     }
-    if (activeList.sortMode === 'completion') {
-      return copy.sort((a, b) => Number(a.completed) - Number(b.completed));
-    }
-    return copy.sort((a, b) => a.sortOrder - b.sortOrder);
-  }, [activeList]);
+  }, [activeList, inListQuery]);
 
-  const sections = useMemo(() => {
+  type ChecklistRenderRow =
+    | { rowType: 'header'; id: string; title: string; count: number }
+    | { rowType: 'item'; id: string; item: ChecklistItem };
+
+  const virtualRows = useMemo<ChecklistRenderRow[]>(() => {
     const map = new Map<string, ChecklistItem[]>();
     for (const item of sortedItems) {
       const sec = item.section || 'General';
@@ -120,12 +182,19 @@ export function ChecklistsScreen() {
       arr.push(item);
       map.set(sec, arr);
     }
-    return Array.from(map.entries());
+    const rows: ChecklistRenderRow[] = [];
+    for (const [sec, items] of map.entries()) {
+      rows.push({ rowType: 'header', id: `sec_${sec}`, title: sec, count: items.length });
+      for (const it of items) {
+        rows.push({ rowType: 'item', id: it.id, item: it });
+      }
+    }
+    return rows;
   }, [sortedItems]);
 
   const doneCount = activeList ? activeList.items.filter((i) => i.completed).length : 0;
   const totalCount = activeList ? activeList.items.length : 0;
-  const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+  const pct = activeList ? getChecklistCompletionPct(activeList) : 0;
 
   const handleAddItem = async () => {
     if (!activeList || !newItemText.trim()) return;
@@ -142,7 +211,7 @@ export function ChecklistsScreen() {
 
   const handleMoveItem = async (item: ChecklistItem, dir: -1 | 1) => {
     if (!activeList) return;
-    const ordered = [...sortedItems];
+    const ordered = [...activeList.items].sort((a, b) => a.sortOrder - b.sortOrder);
     const idx = ordered.findIndex((x) => x.id === item.id);
     const target = idx + dir;
     if (idx < 0 || target < 0 || target >= ordered.length) return;
@@ -157,11 +226,21 @@ export function ChecklistsScreen() {
 
   const handleCreateList = async () => {
     if (!newListTitle.trim()) return;
+    const tags = newListTags
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     const created = await createChecklistList({
       title: newListTitle,
+      description: newListDescription,
+      categoryId: newListCategoryId,
+      tags,
       colorHex: newListColor,
     });
     setNewListTitle('');
+    setNewListDescription('');
+    setNewListTags('');
+    setNewListCategoryId(null);
     setNewListModal(false);
     setActiveListId(created.id);
     bumpChecklists();
@@ -190,6 +269,114 @@ export function ChecklistsScreen() {
           </Pressable>
         </View>
 
+        {/* Global Checklist Search */}
+        <View style={{ paddingHorizontal: 16, marginBottom: 8 }}>
+          <View style={[styles.searchBar, { backgroundColor: tokens.surface, borderColor: tokens.border }]}>
+            <Search size={16} color={tokens.textMuted} />
+            <TextInput
+              value={globalQuery}
+              onChangeText={setGlobalQuery}
+              placeholder="Search lists, items, descriptions, tags…"
+              placeholderTextColor={tokens.textMuted}
+              style={{ flex: 1, color: tokens.text, fontSize: 13.5 }}
+            />
+            {globalQuery.length > 0 && (
+              <Pressable onPress={() => setGlobalQuery('')} hitSlop={8}>
+                <X size={15} color={tokens.textMuted} />
+              </Pressable>
+            )}
+          </View>
+        </View>
+
+        {/* List Filters & Sort */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={[styles.listsStrip, { marginBottom: 6 }]}
+          style={{ maxHeight: 36 }}
+        >
+          {(
+            [
+              ['all', 'All'],
+              ['active', 'Active'],
+              ['completed', 'Completed'],
+              ['pinned', 'Pinned'],
+              ['favourite', 'Favourite'],
+              ['due', 'Due Dates'],
+              ['archived', 'Archived'],
+            ] as Array<[ChecklistFilterMode, string]>
+          ).map(([fk, lbl]) => {
+            const active = listFilter === fk;
+            return (
+              <Pressable
+                key={fk}
+                onPress={() => setListFilter(fk)}
+                style={[
+                  styles.miniChip,
+                  { backgroundColor: active ? tokens.accent : tokens.surface },
+                ]}
+              >
+                <Text style={{ color: active ? tokens.accentOnAccent : tokens.textSecondary, fontSize: 11.5, fontWeight: '700' }}>
+                  {lbl}
+                </Text>
+              </Pressable>
+            );
+          })}
+          {(
+            [
+              ['updated_desc', 'Sort: Modified'],
+              ['created_desc', 'Sort: Created'],
+              ['alpha_asc', 'Sort: A–Z'],
+              ['completion_desc', 'Sort: % Done'],
+              ['due_asc', 'Sort: Due'],
+              ['priority_desc', 'Sort: Priority'],
+            ] as Array<[ChecklistListSortMode, string]>
+          ).map(([sk, lbl]) => {
+            const active = listSortBy === sk;
+            return (
+              <Pressable
+                key={sk}
+                onPress={() => setListSortBy(sk)}
+                style={[
+                  styles.miniChip,
+                  { backgroundColor: active ? tokens.accentSoft : tokens.surfaceInset },
+                ]}
+              >
+                <Text style={{ color: active ? tokens.accent : tokens.textMuted, fontSize: 11.5, fontWeight: '600' }}>
+                  {lbl}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
+        {categories.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={[styles.listsStrip, { marginBottom: 6 }]}
+            style={{ maxHeight: 32 }}
+          >
+            {categories.slice(0, 8).map((c) => {
+              const active = categoryFilter === c.id;
+              return (
+                <Pressable
+                  key={c.id}
+                  onPress={() => setCategoryFilter(active ? null : c.id)}
+                  style={[
+                    styles.miniChip,
+                    { backgroundColor: active ? c.colorHex : tokens.surfaceInset },
+                  ]}
+                >
+                  <Text style={{ color: active ? '#FFF' : tokens.textSecondary, fontSize: 11, fontWeight: '600' }}>
+                    {c.name}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        )}
+
         {/* Lists Selector Strip */}
         <ScrollView
           horizontal
@@ -197,8 +384,9 @@ export function ChecklistsScreen() {
           contentContainerStyle={styles.listsStrip}
           style={{ maxHeight: 46 }}
         >
-          {lists.map((l) => {
+          {filteredLists.map((l) => {
             const active = activeList?.id === l.id;
+            const listPct = getChecklistCompletionPct(l);
             return (
               <Pressable
                 key={l.id}
@@ -219,7 +407,7 @@ export function ChecklistsScreen() {
                     fontSize: 13,
                   }}
                 >
-                  {l.title}
+                  {l.title} ({listPct}%)
                 </Text>
               </Pressable>
             );
@@ -229,275 +417,349 @@ export function ChecklistsScreen() {
         {!activeList ? (
           <EmptyState
             icon={<CheckSquare size={24} color={tokens.accent} />}
-            title="No Checklists Yet"
-            subtitle="Create lists for groceries, travel packing, study sprints, or daily routines."
+            title={globalQuery || listFilter !== 'all' ? 'No Matching Checklists' : 'No Checklists Yet'}
+            subtitle={
+              globalQuery || listFilter !== 'all'
+                ? 'Try clearing your search or switching filters.'
+                : 'Create lists for groceries, travel packing, study sprints, or daily routines.'
+            }
             actionLabel="Create List"
             onAction={() => setNewListModal(true)}
           />
         ) : (
-          <ScrollView contentContainerStyle={styles.contentPad} keyboardShouldPersistTaps="handled">
-            {/* Completion Progress Card */}
-            <MorphSurface variant="card" style={styles.progressCard}>
-              <View style={styles.progressHeader}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.listTitle, { color: tokens.text }]}>
-                    {activeList.title}
-                  </Text>
-                  <Text style={{ color: tokens.textSecondary, fontSize: 12.5 }}>
-                    {doneCount} of {totalCount} completed · {pct}%
-                  </Text>
-                </View>
-
-                <Pressable
-                  onPress={() => {
-                    Alert.alert('Delete List?', `Delete "${activeList.title}"?`, [
-                      { text: 'Cancel', style: 'cancel' },
-                      {
-                        text: 'Delete',
-                        style: 'destructive',
-                        onPress: async () => {
-                          await deleteChecklistList(activeList.id);
-                          setActiveListId(null);
-                          bumpChecklists();
-                        },
-                      },
-                    ]);
-                  }}
-                >
-                  <Trash2 size={17} color={tokens.danger} />
-                </Pressable>
-              </View>
-
-              <View style={[styles.barTrack, { backgroundColor: tokens.surfaceInset }]}>
-                <View
-                  style={[
-                    styles.barFill,
-                    { width: `${pct}%`, backgroundColor: activeList.colorHex },
-                  ]}
-                />
-              </View>
-
-              {/* Sort & Clear Controls */}
-              <View style={styles.sortRow}>
-                {(['manual', 'alpha', 'completion'] as const).map((sm) => {
-                  const active = activeList.sortMode === sm;
-                  return (
-                    <Pressable
-                      key={sm}
-                      onPress={async () => {
-                        await updateChecklistList(activeList.id, { sortMode: sm });
-                        bumpChecklists();
-                      }}
-                      style={[
-                        styles.miniChip,
-                        {
-                          backgroundColor: active
-                            ? tokens.accentSoft
-                            : tokens.surfaceInset,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          color: active ? tokens.accent : tokens.textSecondary,
-                          fontSize: 11.5,
-                          fontWeight: '700',
-                        }}
-                      >
-                        {sm === 'manual' ? 'Manual' : sm === 'alpha' ? 'A–Z' : 'Pending First'}
+          <FlashList
+            data={virtualRows}
+            keyExtractor={(r) => r.id}
+            getItemType={(r) => r.rowType}
+            contentContainerStyle={styles.contentPad}
+            ListHeaderComponent={
+              <View>
+                {/* Completion Progress Card */}
+                <MorphSurface variant="card" style={styles.progressCard}>
+                  <View style={styles.progressHeader}>
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={[styles.listTitle, { color: tokens.text }]}>
+                        {activeList.title}
                       </Text>
-                    </Pressable>
-                  );
-                })}
-                {doneCount > 0 && (
-                  <Pressable
-                    onPress={async () => {
-                      await clearCompletedChecklistItems(activeList.id);
-                      bumpChecklists();
-                    }}
-                    style={[styles.miniChip, { backgroundColor: tokens.dangerSoft }]}
-                  >
-                    <Text style={{ color: tokens.danger, fontSize: 11.5, fontWeight: '700' }}>
-                      Clear Done
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
-            </MorphSurface>
+                      <Text style={{ color: tokens.textSecondary, fontSize: 12.5 }}>
+                        {doneCount} of {totalCount} completed · {pct}%
+                      </Text>
+                    </View>
 
-            {/* Quick Add Item Box */}
-            <MorphSurface variant="card" style={styles.addBox}>
-              <View style={styles.addInputRow}>
-                <TextInput
-                  value={newItemText}
-                  onChangeText={setNewItemText}
-                  onSubmitEditing={handleAddItem}
-                  placeholder="Add item (e.g. Milk, Sourdough, Charger)…"
-                  placeholderTextColor={tokens.textMuted}
-                  style={[
-                    styles.itemInput,
-                    { backgroundColor: tokens.surfaceInset, color: tokens.text },
-                  ]}
-                />
-                <Pressable
-                  onPress={handleAddItem}
-                  style={[styles.addItemBtn, { backgroundColor: activeList.colorHex }]}
-                >
-                  <Plus size={18} color="#FFF" />
-                </Pressable>
-              </View>
-
-              <View style={styles.metaBar}>
-                <TextInput
-                  value={newItemSection}
-                  onChangeText={setNewItemSection}
-                  placeholder="Section"
-                  placeholderTextColor={tokens.textMuted}
-                  style={[
-                    styles.sectionInput,
-                    { backgroundColor: tokens.surfaceInset, color: tokens.text },
-                  ]}
-                />
-                {(['low', 'medium', 'high', 'urgent'] as PriorityLevel[]).map((pr) => (
-                  <Pressable
-                    key={pr}
-                    onPress={() => setNewItemPriority(pr)}
-                    style={[
-                      styles.prioPill,
-                      {
-                        backgroundColor:
-                          newItemPriority === pr
-                            ? `${PRIORITY_META[pr].color}25`
-                            : tokens.surfaceInset,
-                        borderColor:
-                          newItemPriority === pr ? PRIORITY_META[pr].color : 'transparent',
-                        borderWidth: 1,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: PRIORITY_META[pr].color,
-                        fontSize: 11,
-                        fontWeight: '700',
-                      }}
-                    >
-                      {PRIORITY_META[pr].label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </MorphSurface>
-
-            {/* Grouped Checklist Items */}
-            {sections.map(([sectionName, secItems]) => (
-              <View key={sectionName} style={{ marginTop: 14 }}>
-                <Text style={[styles.secHeading, { color: tokens.textSecondary }]}>
-                  {sectionName.toUpperCase()} ({secItems.length})
-                </Text>
-                <MorphSurface variant="card" noPadding>
-                  {secItems.map((it, idx) => (
-                    <View
-                      key={it.id}
-                      style={[
-                        styles.itemRow,
-                        idx < secItems.length - 1
-                          ? {
-                              borderBottomWidth: StyleSheet.hairlineWidth,
-                              borderBottomColor: tokens.divider,
-                            }
-                          : null,
-                      ]}
-                    >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                       <Pressable
                         onPress={async () => {
-                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                          await toggleChecklistItem(it.id, activeList.id, !it.completed);
+                          await updateChecklistList(activeList.id, { isPinned: !activeList.isPinned });
                           bumpChecklists();
                         }}
-                        style={[
-                          styles.checkbox,
-                          {
-                            borderColor: it.completed
-                              ? activeList.colorHex
-                              : tokens.textMuted,
-                            backgroundColor: it.completed
-                              ? activeList.colorHex
-                              : 'transparent',
-                          },
-                        ]}
+                        hitSlop={6}
                       >
-                        {it.completed && <Check size={13} color="#FFF" />}
+                        <Pin
+                          size={16}
+                          color={activeList.isPinned ? tokens.accent : tokens.textMuted}
+                          fill={activeList.isPinned ? tokens.accent : 'none'}
+                        />
                       </Pressable>
-
                       <Pressable
-                        onPress={() => setEditingItem(it)}
-                        style={{ flex: 1 }}
+                        onPress={async () => {
+                          await updateChecklistList(activeList.id, { isFavourite: !activeList.isFavourite });
+                          bumpChecklists();
+                        }}
+                        hitSlop={6}
                       >
-                        <Text
-                          style={[
-                            styles.itemText,
+                        <Heart
+                          size={16}
+                          color={activeList.isFavourite ? '#C94256' : tokens.textMuted}
+                          fill={activeList.isFavourite ? '#C94256' : 'none'}
+                        />
+                      </Pressable>
+                      <Pressable
+                        onPress={async () => {
+                          await updateChecklistList(activeList.id, { isArchived: !activeList.isArchived });
+                          bumpChecklists();
+                        }}
+                        hitSlop={6}
+                      >
+                        <Archive
+                          size={16}
+                          color={activeList.isArchived ? tokens.warning : tokens.textMuted}
+                        />
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          Alert.alert('Delete List?', `Delete "${activeList.title}"?`, [
+                            { text: 'Cancel', style: 'cancel' },
                             {
-                              color: it.completed ? tokens.textMuted : tokens.text,
-                              textDecorationLine: it.completed ? 'line-through' : 'none',
+                              text: 'Delete',
+                              style: 'destructive',
+                              onPress: async () => {
+                                await deleteChecklistList(activeList.id);
+                                setActiveListId(null);
+                                bumpChecklists();
+                              },
+                            },
+                          ]);
+                        }}
+                      >
+                        <Trash2 size={17} color={tokens.danger} />
+                      </Pressable>
+                    </View>
+                  </View>
+
+                  <View style={[styles.barTrack, { backgroundColor: tokens.surfaceInset }]}>
+                    <View
+                      style={[
+                        styles.barFill,
+                        { width: `${pct}%`, backgroundColor: activeList.colorHex },
+                      ]}
+                    />
+                  </View>
+
+                  {/* Sort & Clear Controls */}
+                  <View style={styles.sortRow}>
+                    {(
+                      [
+                        ['manual', 'Manual'],
+                        ['alpha', 'A–Z'],
+                        ['completion', 'Pending First'],
+                        ['priority', 'Priority'],
+                        ['due_date', 'Due Date'],
+                        ['created_desc', 'Newest'],
+                      ] as Array<[ChecklistList['sortMode'], string]>
+                    ).map(([sm, label]) => {
+                      const active = activeList.sortMode === sm;
+                      return (
+                        <Pressable
+                          key={sm}
+                          onPress={async () => {
+                            await updateChecklistList(activeList.id, { sortMode: sm });
+                            bumpChecklists();
+                          }}
+                          style={[
+                            styles.miniChip,
+                            {
+                              backgroundColor: active
+                                ? tokens.accentSoft
+                                : tokens.surfaceInset,
                             },
                           ]}
                         >
-                          {it.text}
-                        </Text>
-                        {(!!it.description || !!it.dueDate || it.priority !== 'medium') && (
-                          <View style={styles.itemSubRow}>
-                            {it.priority !== 'medium' && (
-                              <Text
-                                style={{
-                                  color: PRIORITY_META[it.priority].color,
-                                  fontSize: 11,
-                                  fontWeight: '700',
-                                }}
-                              >
-                                {PRIORITY_META[it.priority].label}
-                              </Text>
-                            )}
-                            {!!it.dueDate && (
-                              <Text style={{ color: tokens.textMuted, fontSize: 11 }}>
-                                Due {it.dueDate}
-                              </Text>
-                            )}
-                            {!!it.description && (
-                              <Text style={{ color: tokens.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
-                                {it.description}
-                              </Text>
-                            )}
-                          </View>
-                        )}
-                      </Pressable>
-
-                      {activeList.sortMode === 'manual' && (
-                        <View style={styles.moveBtns}>
-                          <Pressable onPress={() => handleMoveItem(it, -1)} hitSlop={6}>
-                            <ArrowUp size={14} color={tokens.textMuted} />
-                          </Pressable>
-                          <Pressable onPress={() => handleMoveItem(it, 1)} hitSlop={6}>
-                            <ArrowDown size={14} color={tokens.textMuted} />
-                          </Pressable>
-                        </View>
-                      )}
-
+                          <Text
+                            style={{
+                              color: active ? tokens.accent : tokens.textSecondary,
+                              fontSize: 11.5,
+                              fontWeight: '700',
+                            }}
+                          >
+                            {label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                    {doneCount > 0 && (
                       <Pressable
                         onPress={async () => {
-                          await deleteChecklistItem(it.id, activeList.id);
+                          await clearCompletedChecklistItems(activeList.id);
                           bumpChecklists();
                         }}
-                        hitSlop={8}
+                        style={[styles.miniChip, { backgroundColor: tokens.dangerSoft }]}
                       >
-                        <Trash2 size={15} color={tokens.danger} />
+                        <Text style={{ color: tokens.danger, fontSize: 11.5, fontWeight: '700' }}>
+                          Clear Done
+                        </Text>
                       </Pressable>
-                    </View>
-                  ))}
+                    )}
+                  </View>
+                </MorphSurface>
+
+                {/* In-List Search Filter */}
+                <View style={[styles.searchBar, { backgroundColor: tokens.surface, borderColor: tokens.border, marginBottom: 10 }]}>
+                  <Search size={14} color={tokens.textMuted} />
+                  <TextInput
+                    value={inListQuery}
+                    onChangeText={setInListQuery}
+                    placeholder={`Search inside "${activeList.title}"…`}
+                    placeholderTextColor={tokens.textMuted}
+                    style={{ flex: 1, color: tokens.text, fontSize: 13 }}
+                  />
+                  {inListQuery.length > 0 && (
+                    <Pressable onPress={() => setInListQuery('')} hitSlop={8}>
+                      <X size={14} color={tokens.textMuted} />
+                    </Pressable>
+                  )}
+                </View>
+
+                {/* Quick Add Item Box */}
+                <MorphSurface variant="card" style={styles.addBox}>
+                  <View style={styles.addInputRow}>
+                    <TextInput
+                      value={newItemText}
+                      onChangeText={setNewItemText}
+                      onSubmitEditing={handleAddItem}
+                      placeholder="Add item (e.g. Milk, Sourdough, Charger)…"
+                      placeholderTextColor={tokens.textMuted}
+                      style={[
+                        styles.itemInput,
+                        { backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    />
+                    <Pressable
+                      onPress={() => setVoiceTarget('item')}
+                      style={[styles.addItemBtn, { backgroundColor: tokens.accentSoft }]}
+                    >
+                      <Mic size={16} color={tokens.accent} />
+                    </Pressable>
+                    <Pressable
+                      onPress={handleAddItem}
+                      style={[styles.addItemBtn, { backgroundColor: activeList.colorHex }]}
+                    >
+                      <Plus size={18} color="#FFF" />
+                    </Pressable>
+                  </View>
+
+                  <View style={styles.metaBar}>
+                    <TextInput
+                      value={newItemSection}
+                      onChangeText={setNewItemSection}
+                      placeholder="Section"
+                      placeholderTextColor={tokens.textMuted}
+                      style={[
+                        styles.sectionInput,
+                        { backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    />
+                    {(['low', 'medium', 'high', 'urgent'] as PriorityLevel[]).map((pr) => (
+                      <Pressable
+                        key={pr}
+                        onPress={() => setNewItemPriority(pr)}
+                        style={[
+                          styles.prioPill,
+                          {
+                            backgroundColor:
+                              newItemPriority === pr
+                                ? `${PRIORITY_META[pr].color}25`
+                                : tokens.surfaceInset,
+                            borderColor:
+                              newItemPriority === pr ? PRIORITY_META[pr].color : 'transparent',
+                            borderWidth: 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: PRIORITY_META[pr].color,
+                            fontSize: 11,
+                            fontWeight: '700',
+                          }}
+                        >
+                          {PRIORITY_META[pr].label}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
                 </MorphSurface>
               </View>
-            ))}
-          </ScrollView>
+            }
+            renderItem={({ item: row }) => {
+              if (row.rowType === 'header') {
+                return (
+                  <Text style={[styles.secHeading, { color: tokens.textSecondary, marginTop: 14 }]}>
+                    {row.title.toUpperCase()} ({row.count})
+                  </Text>
+                );
+              }
+              const it = row.item;
+              return (
+                <MorphSurface variant="card" noPadding style={{ marginBottom: 6 }}>
+                  <View style={styles.itemRow}>
+                    <Pressable
+                      onPress={async () => {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                        await toggleChecklistItem(it.id, activeList.id, !it.completed);
+                        bumpChecklists();
+                      }}
+                      style={[
+                        styles.checkbox,
+                        {
+                          borderColor: it.completed
+                            ? activeList.colorHex
+                            : tokens.textMuted,
+                          backgroundColor: it.completed
+                            ? activeList.colorHex
+                            : 'transparent',
+                        },
+                      ]}
+                    >
+                      {it.completed && <Check size={13} color="#FFF" />}
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() => setEditingItem(it)}
+                      style={{ flex: 1 }}
+                    >
+                      <Text
+                        style={[
+                          styles.itemText,
+                          {
+                            color: it.completed ? tokens.textMuted : tokens.text,
+                            textDecorationLine: it.completed ? 'line-through' : 'none',
+                          },
+                        ]}
+                      >
+                        {it.text}
+                      </Text>
+                      {(!!it.description || !!it.dueDate || it.priority !== 'medium') && (
+                        <View style={styles.itemSubRow}>
+                          {it.priority !== 'medium' && (
+                            <Text
+                              style={{
+                                color: PRIORITY_META[it.priority].color,
+                                fontSize: 11,
+                                fontWeight: '700',
+                              }}
+                            >
+                              {PRIORITY_META[it.priority].label}
+                            </Text>
+                          )}
+                          {!!it.dueDate && (
+                            <Text style={{ color: tokens.textMuted, fontSize: 11 }}>
+                              Due {it.dueDate}
+                            </Text>
+                          )}
+                          {!!it.description && (
+                            <Text style={{ color: tokens.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
+                              {it.description}
+                            </Text>
+                          )}
+                        </View>
+                      )}
+                    </Pressable>
+
+                    {activeList.sortMode === 'manual' && !inListQuery.trim() && (
+                      <View style={styles.moveBtns}>
+                        <Pressable onPress={() => handleMoveItem(it, -1)} hitSlop={6}>
+                          <ArrowUp size={14} color={tokens.textMuted} />
+                        </Pressable>
+                        <Pressable onPress={() => handleMoveItem(it, 1)} hitSlop={6}>
+                          <ArrowDown size={14} color={tokens.textMuted} />
+                        </Pressable>
+                      </View>
+                    )}
+
+                    <Pressable
+                      onPress={async () => {
+                        await deleteChecklistItem(it.id, activeList.id);
+                        bumpChecklists();
+                      }}
+                      hitSlop={8}
+                    >
+                      <Trash2 size={15} color={tokens.danger} />
+                    </Pressable>
+                  </View>
+                </MorphSurface>
+              );
+            }}
+          />
         )}
 
         {/* New Checklist Modal */}
@@ -531,17 +793,68 @@ export function ChecklistsScreen() {
                   {newListTitle.trim() || 'Untitled List'}
                 </Text>
               </View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <TextInput
+                  value={newListTitle}
+                  onChangeText={setNewListTitle}
+                  onSubmitEditing={handleCreateList}
+                  placeholder="List title (e.g. Travel Packing)"
+                  placeholderTextColor={tokens.textMuted}
+                  style={[
+                    styles.modalInput,
+                    { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                  ]}
+                />
+                <Pressable
+                  onPress={() => setVoiceTarget('newListTitle')}
+                  style={[styles.addItemBtn, { backgroundColor: tokens.accentSoft, marginBottom: 8 }]}
+                >
+                  <Mic size={16} color={tokens.accent} />
+                </Pressable>
+              </View>
               <TextInput
-                value={newListTitle}
-                onChangeText={setNewListTitle}
-                onSubmitEditing={handleCreateList}
-                placeholder="List title (e.g. Travel Packing)"
+                value={newListDescription}
+                onChangeText={setNewListDescription}
+                placeholder="Description (optional)"
                 placeholderTextColor={tokens.textMuted}
                 style={[
-                  styles.itemInput,
-                  { backgroundColor: tokens.surfaceInset, color: tokens.text, marginBottom: 12 },
+                  styles.modalInput,
+                  { backgroundColor: tokens.surfaceInset, color: tokens.text },
                 ]}
               />
+              <TextInput
+                value={newListTags}
+                onChangeText={setNewListTags}
+                placeholder="Tags (comma-separated)"
+                placeholderTextColor={tokens.textMuted}
+                style={[
+                  styles.modalInput,
+                  { backgroundColor: tokens.surfaceInset, color: tokens.text },
+                ]}
+              />
+              {categories.length > 0 && (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
+                  <View style={{ flexDirection: 'row', gap: 6 }}>
+                    {categories.slice(0, 8).map((c) => {
+                      const active = newListCategoryId === c.id;
+                      return (
+                        <Pressable
+                          key={c.id}
+                          onPress={() => setNewListCategoryId(active ? null : c.id)}
+                          style={[
+                            styles.miniChip,
+                            { backgroundColor: active ? c.colorHex : tokens.surfaceInset },
+                          ]}
+                        >
+                          <Text style={{ color: active ? '#FFF' : tokens.text, fontSize: 11, fontWeight: '600' }}>
+                            {c.name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </ScrollView>
+              )}
               <View style={styles.colorRow}>
                 {LIST_COLORS.map((c) => (
                   <Pressable
@@ -596,24 +909,32 @@ export function ChecklistsScreen() {
                     <X size={18} color={tokens.textMuted} />
                   </Pressable>
                 </View>
-                <TextInput
-                  value={editingItem.text}
-                  onChangeText={(t) => setEditingItem({ ...editingItem, text: t })}
-                  placeholder="Item title"
-                  placeholderTextColor={tokens.textMuted}
-                  style={[
-                    styles.itemInput,
-                    { backgroundColor: tokens.surfaceInset, color: tokens.text, marginBottom: 8 },
-                  ]}
-                />
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <TextInput
+                    value={editingItem.text}
+                    onChangeText={(t) => setEditingItem({ ...editingItem, text: t })}
+                    placeholder="Item title"
+                    placeholderTextColor={tokens.textMuted}
+                    style={[
+                      styles.modalInput,
+                      { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                    ]}
+                  />
+                  <Pressable
+                    onPress={() => setVoiceTarget('editItem')}
+                    style={[styles.addItemBtn, { backgroundColor: tokens.accentSoft, marginBottom: 8 }]}
+                  >
+                    <Mic size={16} color={tokens.accent} />
+                  </Pressable>
+                </View>
                 <TextInput
                   value={editingItem.description}
                   onChangeText={(d) => setEditingItem({ ...editingItem, description: d })}
                   placeholder="Description or note…"
                   placeholderTextColor={tokens.textMuted}
                   style={[
-                    styles.itemInput,
-                    { backgroundColor: tokens.surfaceInset, color: tokens.text, marginBottom: 8 },
+                    styles.modalInput,
+                    { backgroundColor: tokens.surfaceInset, color: tokens.text },
                   ]}
                 />
                 <TextInput
@@ -624,7 +945,7 @@ export function ChecklistsScreen() {
                   placeholder="Due date (YYYY-MM-DD)"
                   placeholderTextColor={tokens.textMuted}
                   style={[
-                    styles.itemInput,
+                    styles.modalInput,
                     { backgroundColor: tokens.surfaceInset, color: tokens.text, marginBottom: 10 },
                   ]}
                 />
@@ -648,6 +969,26 @@ export function ChecklistsScreen() {
             </KeyboardAvoidingView>
           )}
         </Modal>
+
+        <VoiceTypingModal
+          visible={Boolean(voiceTarget)}
+          title="Voice Checklist Input"
+          onClose={() => setVoiceTarget(null)}
+          onInsertText={(text) => {
+            if (voiceTarget === 'item') {
+              setNewItemText((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
+            } else if (voiceTarget === 'newListTitle') {
+              setNewListTitle((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
+            } else if (voiceTarget === 'editItem' && editingItem) {
+              setEditingItem({
+                ...editingItem,
+                text: editingItem.text.trim()
+                  ? `${editingItem.text.trimEnd()} ${text}`
+                  : text,
+              });
+            }
+          }}
+        />
         </KeyboardAvoidingView>
       </SafeAreaView>
     </LinearGradient>
@@ -738,6 +1079,24 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  searchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    minHeight: 40,
+    borderRadius: 11,
+    borderWidth: 1,
+  },
+  modalInput: {
+    width: '100%',
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    fontSize: 14.5,
+    marginBottom: 8,
   },
   metaBar: {
     flexDirection: 'row',

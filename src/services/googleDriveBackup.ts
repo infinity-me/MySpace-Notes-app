@@ -8,6 +8,7 @@ import {
   restoreBackupFromBytes,
 } from './backupSync';
 import { AppUserError, logSafeDevError } from '../utils/errors';
+import { clearNativeDriveCreds, syncDriveCredsToNative } from './syncManager';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -74,6 +75,13 @@ async function saveGoogleSession(session: GoogleDriveSession): Promise<void> {
   await SecureStore.setItemAsync(TOKEN_STORE_KEY, JSON.stringify(session), {
     keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
   });
+  const clientId = await getConfiguredGoogleClientId();
+  await syncDriveCredsToNative({
+    clientId,
+    accessToken: session.accessToken,
+    refreshToken: session.refreshToken,
+    expiresAt: session.expiresAt,
+  });
 }
 
 export async function disconnectGoogleDrive(): Promise<void> {
@@ -85,9 +93,10 @@ export async function disconnectGoogleDrive(): Promise<void> {
     ).catch(() => {});
   }
   await SecureStore.deleteItemAsync(TOKEN_STORE_KEY);
+  await clearNativeDriveCreds();
 }
 
-async function getValidAccessToken(): Promise<GoogleDriveSession> {
+export async function getValidAccessToken(): Promise<GoogleDriveSession> {
   const session = await getStoredGoogleSession();
   if (!session) {
     throw new AppUserError('Connect your Google account before backing up to Drive.', {

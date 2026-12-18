@@ -1,10 +1,14 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  LayoutAnimation,
+  Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
+  UIManager,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -13,34 +17,45 @@ import { Image } from 'expo-image';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   Cake,
   Calendar as CalendarIcon,
   Camera,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Feather,
+  FileText,
   Heart,
   LayoutGrid,
+  Link2,
+  Mic,
   Pin,
   Plus,
   Search,
   Sparkles,
   StickyNote as StickyIcon,
   User,
+  X,
 } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
 import { useAppData } from '../state/AppDataContext';
 import { useSecurity } from '../security/SecurityContext';
+import { useResponsiveLayout } from '../theme/responsive';
 import { RootStackParamList } from '../types/navigation';
 import {
   CalendarEvent,
   Category,
+  ChecklistList,
   HomeSectionId,
   NoteListItem,
   StickyNote,
 } from '../types/models';
 import { queryNoteListItems } from '../db/notesRepo';
 import { listCategories } from '../db/foldersRepo';
+import { listChecklists } from '../db/checklistsRepo';
 import { listStickyNotes } from '../db/stickiesRepo';
 import { getUpcomingEvents } from '../db/calendarRepo';
 import { getRecentSections, RecentSectionEntry } from '../db/settingsRepo';
@@ -48,34 +63,41 @@ import { getGreeting, formatReadableDate, toDateISO } from '../utils/date';
 import { MorphSurface } from '../components/common/MorphSurface';
 import { NoteCard } from '../components/notes/NoteCard';
 import { QuickCreateActionId, QuickCreateSheet } from '../components/common/QuickCreateSheet';
-import { createId } from '../utils/id';
+
+if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
+  UIManager.setLayoutAnimationEnabledExperimental(true);
+}
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => void }) {
-  const { settings, tokens } = useTheme();
-  const { dbReady, notesRev, stickiesRev, calendarRev, metaRev } = useAppData();
+  const { settings, tokens, updateSettings } = useTheme();
+  const { dbReady, notesRev, checklistsRev, stickiesRev, calendarRev, metaRev } = useAppData();
   const { requestAuthentication } = useSecurity();
   const nav = useNavigation<Nav>();
+  const responsive = useResponsiveLayout();
 
   const [pinned, setPinned] = useState<NoteListItem[]>([]);
   const [recent, setRecent] = useState<NoteListItem[]>([]);
   const [favourites, setFavourites] = useState<NoteListItem[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [checklists, setChecklists] = useState<ChecklistList[]>([]);
   const [stickies, setStickies] = useState<StickyNote[]>([]);
   const [events, setEvents] = useState<Array<CalendarEvent & { occurrenceDateISO: string }>>([]);
   const [recentSections, setRecentSections] = useState<RecentSectionEntry[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [reorderShortcutsModal, setReorderShortcutsModal] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     if (!dbReady) return;
-    const [pinList, recList, favList, cats, stks, upEvents, recSec] =
+    const [pinList, recList, favList, cats, chks, stks, upEvents, recSec] =
       await Promise.all([
         queryNoteListItems({ smartView: 'pinned', limit: 8 }),
         queryNoteListItems({ smartView: 'recent_modified', sortBy: 'updated_desc', limit: 8 }),
         queryNoteListItems({ smartView: 'favourites', limit: 8 }),
         listCategories(),
+        listChecklists(),
         listStickyNotes(),
         getUpcomingEvents(14, 5),
         getRecentSections(),
@@ -84,6 +106,7 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
     setRecent(recList);
     setFavourites(favList);
     setCategories(cats);
+    setChecklists(chks.filter((c) => !c.isArchived).slice(0, 5));
     setStickies(stks.slice(0, 6));
     setEvents(upEvents);
     setRecentSections(recSec);
@@ -91,7 +114,7 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
 
   useEffect(() => {
     loadDashboard();
-  }, [loadDashboard, notesRev, stickiesRev, calendarRev, metaRev]);
+  }, [loadDashboard, notesRev, checklistsRev, stickiesRev, calendarRev, metaRev]);
 
   useFocusEffect(
     useCallback(() => {
@@ -167,85 +190,216 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
     </View>
   );
 
+  const allShortcuts = useMemo(
+    () => [
+      {
+        id: 'notes',
+        label: 'Notes',
+        color: '#6D68B5',
+        icon: <FileText size={18} color="#6D68B5" />,
+        onPress: () => (nav as any).navigate('Notes'),
+      },
+      {
+        id: 'journal',
+        label: 'Journal',
+        color: '#5A7D5B',
+        icon: <Feather size={18} color="#5A7D5B" />,
+        onPress: () => nav.navigate('JournalMemories', { initialTab: 'journal' }),
+      },
+      {
+        id: 'gratitude',
+        label: 'Gratitude',
+        color: '#B57424',
+        icon: <Heart size={18} color="#B57424" />,
+        onPress: () => nav.navigate('Gratitude', {}),
+      },
+      {
+        id: 'memories',
+        label: 'Memories',
+        color: '#A85C6F',
+        icon: <Camera size={18} color="#A85C6F" />,
+        onPress: () => nav.navigate('JournalMemories', { initialTab: 'memories' }),
+      },
+      {
+        id: 'stories',
+        label: 'Stories',
+        color: '#8C6D9B',
+        icon: <BookOpen size={18} color="#8C6D9B" />,
+        onPress: () => nav.navigate('JournalMemories', { initialTab: 'stories' }),
+      },
+      {
+        id: 'checklists',
+        label: 'Checklists',
+        color: '#3E8473',
+        icon: <CheckSquare size={18} color="#3E8473" />,
+        onPress: () => nav.navigate('Checklists', {}),
+      },
+      {
+        id: 'audio',
+        label: 'Audio Notes',
+        color: '#6D68B5',
+        icon: <Mic size={18} color="#6D68B5" />,
+        onPress: () => nav.navigate('AudioNotes', {}),
+      },
+      {
+        id: 'stickies',
+        label: 'Sticky Notes',
+        color: '#B68536',
+        icon: <StickyIcon size={18} color="#B68536" />,
+        onPress: () => nav.navigate('StickyNotes'),
+      },
+      {
+        id: 'links',
+        label: 'Saved Links',
+        color: '#4A7B9D',
+        icon: <Link2 size={18} color="#4A7B9D" />,
+        onPress: () => nav.navigate('Links', {}),
+      },
+      {
+        id: 'calendar',
+        label: 'Calendar',
+        color: '#B57424',
+        icon: <CalendarIcon size={18} color="#B57424" />,
+        onPress: () => (nav as any).navigate('Calendar'),
+      },
+      {
+        id: 'birthdays',
+        label: 'Birthdays',
+        color: '#C25464',
+        icon: <Cake size={18} color="#C25464" />,
+        onPress: () => nav.navigate('Birthdays', {}),
+      },
+      {
+        id: 'widgets',
+        label: 'Widgets',
+        color: tokens.accent,
+        icon: <LayoutGrid size={18} color={tokens.accent} />,
+        onPress: () => nav.navigate('WidgetStudio'),
+      },
+    ],
+    [nav, tokens.accent],
+  );
+
+  const orderedShortcuts = useMemo(() => {
+    const order = settings.shortcutOrder ?? [];
+    if (order.length === 0) return allShortcuts;
+    const rank = new Map(order.map((id, i) => [id, i]));
+    return [...allShortcuts].sort(
+      (a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999),
+    );
+  }, [allShortcuts, settings.shortcutOrder]);
+
+  const toggleShortcutsExpanded = () => {
+    if (!settings.reducedMotion) {
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    }
+    updateSettings({ quickShortcutsExpanded: !settings.quickShortcutsExpanded });
+  };
+
+  const toggleChecklistsPreviewExpanded = () => {
+    if (!settings.reducedMotion) {
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    }
+    updateSettings({ checklistsPreviewExpanded: !settings.checklistsPreviewExpanded });
+  };
+
+  const moveShortcut = (id: string, dir: -1 | 1) => {
+    const list = orderedShortcuts.map((s) => s.id);
+    const idx = list.indexOf(id);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= list.length) return;
+    const [m] = list.splice(idx, 1);
+    list.splice(target, 0, m);
+    updateSettings({ shortcutOrder: list });
+  };
+
   const renderSection = (id: HomeSectionId) => {
     if (settings.hiddenHomeSections.includes(id)) return null;
 
     switch (id) {
-      case 'quick_shortcuts':
+      case 'quick_shortcuts': {
+        const expanded = Boolean(settings.quickShortcutsExpanded);
+        const gridCols = responsive.listColumns(3);
+        const tileWidth = `${Math.floor(100 / gridCols) - 2}%` as any;
         return (
           <View key={id} style={styles.sectionBlock}>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.horizontalGap}
-            >
-              {[
-                {
-                  label: 'Journal',
-                  color: '#5A7D5B',
-                  icon: <Feather size={18} color="#5A7D5B" />,
-                  onPress: () => nav.navigate('JournalMemories', { initialTab: 'journal' }),
-                },
-                {
-                  label: 'Gratitude',
-                  color: '#B57424',
-                  icon: <Heart size={18} color="#B57424" />,
-                  onPress: () => nav.navigate('Gratitude', {}),
-                },
-                {
-                  label: 'Memories',
-                  color: '#A85C6F',
-                  icon: <Camera size={18} color="#A85C6F" />,
-                  onPress: () => nav.navigate('JournalMemories', { initialTab: 'memories' }),
-                },
-                {
-                  label: 'Stories',
-                  color: '#8C6D9B',
-                  icon: <BookOpen size={18} color="#8C6D9B" />,
-                  onPress: () => nav.navigate('JournalMemories', { initialTab: 'stories' }),
-                },
-                {
-                  label: 'Checklists',
-                  color: '#3E8473',
-                  icon: <CheckSquare size={18} color="#3E8473" />,
-                  onPress: () => nav.navigate('Checklists', {}),
-                },
-                {
-                  label: 'Sticky Board',
-                  color: '#B68536',
-                  icon: <StickyIcon size={18} color="#B68536" />,
-                  onPress: () => nav.navigate('StickyNotes'),
-                },
-                {
-                  label: 'Birthdays',
-                  color: '#C25464',
-                  icon: <Cake size={18} color="#C25464" />,
-                  onPress: () => nav.navigate('Birthdays', {}),
-                },
-                {
-                  label: 'Widgets',
-                  color: tokens.accent,
-                  icon: <LayoutGrid size={18} color={tokens.accent} />,
-                  onPress: () => nav.navigate('WidgetStudio'),
-                },
-              ].map((sc) => (
-                <Pressable key={sc.label} onPress={sc.onPress}>
-                  <MorphSurface variant="card" radius={tokens.radius} style={styles.studioPill}>
-                    <View style={[styles.studioIcon, { backgroundColor: `${sc.color}1E` }]}>
-                      {sc.icon}
-                    </View>
-                    <Text
-                      style={[
-                        styles.studioLabel,
-                        { color: tokens.text, fontFamily: tokens.fontFamily },
-                      ]}
-                    >
-                      {sc.label}
-                    </Text>
-                  </MorphSurface>
+            <View style={styles.sectionHeader}>
+              <View style={styles.sectionTitleWrap}>
+                <LayoutGrid size={15} color={tokens.accent} />
+                <Text style={[styles.sectionTitle, { color: tokens.text, fontFamily: tokens.fontFamily }]}>
+                  Quick Shortcuts
+                </Text>
+              </View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <Pressable onPress={() => setReorderShortcutsModal(true)} hitSlop={6}>
+                  <Text style={{ color: tokens.textMuted, fontSize: 12, fontWeight: '600' }}>
+                    Reorder
+                  </Text>
                 </Pressable>
-              ))}
-            </ScrollView>
+                <Pressable
+                  onPress={toggleShortcutsExpanded}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                  hitSlop={6}
+                >
+                  <Text style={{ color: tokens.accent, fontSize: 12.5, fontWeight: '700' }}>
+                    {expanded ? 'Collapse' : 'Show All'}
+                  </Text>
+                  {expanded ? (
+                    <ChevronUp size={15} color={tokens.accent} />
+                  ) : (
+                    <ChevronDown size={15} color={tokens.accent} />
+                  )}
+                </Pressable>
+              </View>
+            </View>
+
+            {expanded ? (
+              <View style={styles.shortcutGrid}>
+                {orderedShortcuts.map((sc) => (
+                  <Pressable key={sc.id} onPress={sc.onPress} style={{ width: tileWidth }}>
+                    <MorphSurface variant="card" radius={tokens.radius} style={styles.shortcutGridTile}>
+                      <View style={[styles.studioIcon, { backgroundColor: `${sc.color}1E` }]}>
+                        {sc.icon}
+                      </View>
+                      <Text
+                        style={[
+                          styles.studioLabel,
+                          { color: tokens.text, fontFamily: tokens.fontFamily },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {sc.label}
+                      </Text>
+                    </MorphSurface>
+                  </Pressable>
+                ))}
+              </View>
+            ) : (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.horizontalGap}
+              >
+                {orderedShortcuts.map((sc) => (
+                  <Pressable key={sc.id} onPress={sc.onPress}>
+                    <MorphSurface variant="card" radius={tokens.radius} style={styles.studioPill}>
+                      <View style={[styles.studioIcon, { backgroundColor: `${sc.color}1E` }]}>
+                        {sc.icon}
+                      </View>
+                      <Text
+                        style={[
+                          styles.studioLabel,
+                          { color: tokens.text, fontFamily: tokens.fontFamily },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {sc.label}
+                      </Text>
+                    </MorphSurface>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            )}
 
             {/* Category shortcuts */}
             <ScrollView
@@ -277,8 +431,61 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
                 </Pressable>
               ))}
             </ScrollView>
+
+            {/* Expandable Checklists Preview Card */}
+            {checklists.length > 0 && (
+              <View style={{ marginTop: 14 }}>
+                <View style={styles.sectionHeader}>
+                  <View style={styles.sectionTitleWrap}>
+                    <CheckSquare size={15} color="#3E8473" />
+                    <Text style={[styles.sectionTitle, { color: tokens.text, fontFamily: tokens.fontFamily }]}>
+                      Checklists ({checklists.length})
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={toggleChecklistsPreviewExpanded}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                  >
+                    <Text style={{ color: tokens.accent, fontSize: 12.5, fontWeight: '700' }}>
+                      {settings.checklistsPreviewExpanded ? 'Collapse' : 'Expand'}
+                    </Text>
+                    {settings.checklistsPreviewExpanded ? (
+                      <ChevronUp size={15} color={tokens.accent} />
+                    ) : (
+                      <ChevronDown size={15} color={tokens.accent} />
+                    )}
+                  </Pressable>
+                </View>
+                {(settings.checklistsPreviewExpanded ? checklists : checklists.slice(0, 2)).map((cl) => {
+                  const done = cl.items.filter((it) => it.completed).length;
+                  const pct = cl.items.length > 0 ? Math.round((done / cl.items.length) * 100) : 0;
+                  return (
+                    <Pressable
+                      key={cl.id}
+                      onPress={() => nav.navigate('Checklists', { listId: cl.id })}
+                      style={{ marginBottom: 8 }}
+                    >
+                      <MorphSurface variant="card">
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 14 }}>{cl.title}</Text>
+                          <Text style={{ color: cl.colorHex, fontWeight: '700', fontSize: 12 }}>
+                            {done}/{cl.items.length} · {pct}%
+                          </Text>
+                        </View>
+                        {settings.checklistsPreviewExpanded && cl.items.slice(0, 3).map((it) => (
+                          <Text key={it.id} style={{ color: tokens.textSecondary, fontSize: 12, marginTop: 3 }} numberOfLines={1}>
+                            {it.completed ? '☑' : '☐'} {it.text}
+                          </Text>
+                        ))}
+                      </MorphSurface>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
           </View>
         );
+      }
 
       case 'daily_journal':
         return (
@@ -660,6 +867,62 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
           onClose={() => setQuickCreateOpen(false)}
           onSelect={handleQuickAction}
         />
+
+        {/* Reorder Home Shortcuts Modal */}
+        <Modal
+          visible={reorderShortcutsModal}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setReorderShortcutsModal(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <MorphSurface variant="elevated" style={styles.modalCard}>
+              <View style={styles.sectionHeader}>
+                <Text style={[styles.sectionTitle, { color: tokens.text }]}>Reorder Shortcuts</Text>
+                <Pressable onPress={() => setReorderShortcutsModal(false)}>
+                  <X size={18} color={tokens.textMuted} />
+                </Pressable>
+              </View>
+              <ScrollView style={{ maxHeight: 380 }}>
+                {orderedShortcuts.map((sc, idx) => (
+                  <View
+                    key={sc.id}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      paddingVertical: 10,
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: tokens.divider,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                      {sc.icon}
+                      <Text style={{ color: tokens.text, fontWeight: '600', fontSize: 14 }}>
+                        {sc.label}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <Pressable onPress={() => moveShortcut(sc.id, -1)} disabled={idx === 0} hitSlop={8}>
+                        <ArrowUp size={16} color={idx === 0 ? tokens.textMuted : tokens.accent} />
+                      </Pressable>
+                      <Pressable
+                        onPress={() => moveShortcut(sc.id, 1)}
+                        disabled={idx === orderedShortcuts.length - 1}
+                        hitSlop={8}
+                      >
+                        <ArrowDown
+                          size={16}
+                          color={idx === orderedShortcuts.length - 1 ? tokens.textMuted : tokens.accent}
+                        />
+                      </Pressable>
+                    </View>
+                  </View>
+                ))}
+              </ScrollView>
+            </MorphSurface>
+          </View>
+        </Modal>
       </SafeAreaView>
     </LinearGradient>
   );
@@ -861,5 +1124,26 @@ const styles = StyleSheet.create({
   recentChip: {
     paddingHorizontal: 12,
     paddingVertical: 7,
+  },
+  shortcutGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  shortcutGridTile: {
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 6,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(10,12,18,0.5)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 420,
+    alignSelf: 'center',
   },
 });

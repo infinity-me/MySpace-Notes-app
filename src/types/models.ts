@@ -29,6 +29,7 @@ export type PreviewMode =
 
 export type SortOrder =
   | 'updated_desc'
+  | 'updated_asc'
   | 'created_desc'
   | 'created_asc'
   | 'alpha_asc'
@@ -36,7 +37,10 @@ export type SortOrder =
   | 'custom_order'
   | 'pinned_first'
   | 'color'
-  | 'category';
+  | 'category'
+  | 'priority'
+  | 'kind'
+  | 'recent_accessed';
 
 export type MorphismStyle =
   | 'minimal_flat'
@@ -238,7 +242,76 @@ export interface LinkPreviewItem {
   title: string;
   description?: string;
   imageUrl?: string;
+  faviconUrl?: string | null;
+  cachedThumbUri?: string | null;
+  personalNote?: string;
+  categoryId?: string | null;
+  collectionId?: string | null;
+  tags?: string[];
+  isPinned?: boolean;
+  isFavourite?: boolean;
+  isArchived?: boolean;
+  isHidden?: boolean;
+  isLocked?: boolean;
+  fetchedAt?: number | null;
   domain: string;
+  createdAt: number;
+}
+
+export interface SavedLinkRecord {
+  id: string;
+  url: string;
+  domain: string;
+  title: string;
+  description: string;
+  personalNote: string;
+  imageUrl: string | null;
+  cachedThumbUri: string | null;
+  faviconUrl: string | null;
+  categoryId: string | null;
+  collectionId: string | null;
+  tags: string[];
+  isPinned: boolean;
+  isFavourite: boolean;
+  isArchived: boolean;
+  isHidden: boolean;
+  isLocked: boolean;
+  isDeleted: boolean;
+  fetchedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AudioNoteRecord {
+  id: string;
+  title: string;
+  audioUri: string;
+  durationMs: number;
+  sizeBytes: number;
+  waveform: number[];
+  transcript: string;
+  linkedNoteId: string | null;
+  folderId: string | null;
+  categoryId: string | null;
+  tags: string[];
+  isPinned: boolean;
+  isFavourite: boolean;
+  isArchived: boolean;
+  isHidden: boolean;
+  isLocked: boolean;
+  isDeleted: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NoteRevisionRecord {
+  id: string;
+  noteId: string;
+  title: string;
+  documentJson: string;
+  revision: number;
+  reason: 'manual' | 'autosave' | 'conflict' | 'restore';
+  deviceId: string;
   createdAt: number;
 }
 
@@ -286,6 +359,9 @@ export interface NoteListItem {
   wordCount: number;
   isSample: boolean;
   sortOrder: number;
+  priority?: PriorityLevel;
+  lastAccessedAt?: number;
+  revision?: number;
   reminderAt?: number | null;
   notificationId?: string | null;
   tags: Tag[];
@@ -334,6 +410,7 @@ export interface NotesQueryOptions {
   eventDate?: string | null;
   kind?: NoteKind | null;
   sortBy?: SortOrder;
+  pinnedFirst?: boolean;
   search?: string;
   includeHidden?: boolean;
   limit?: number;
@@ -362,10 +439,15 @@ export interface ChecklistItem {
 export interface ChecklistList {
   id: string;
   title: string;
+  description?: string;
   categoryId: string | null;
+  tags?: string[];
+  dueDate?: string | null;
   colorHex: string;
-  sortMode: 'manual' | 'alpha' | 'completion';
+  sortMode: 'manual' | 'alpha' | 'completion' | 'priority' | 'due_date' | 'created_desc' | 'updated_desc';
   isPinned: boolean;
+  isFavourite?: boolean;
+  isArchived?: boolean;
   linkedNoteId: string | null;
   isSample: boolean;
   items: ChecklistItem[];
@@ -402,6 +484,17 @@ export interface StickyNote {
 
 export type RecurrenceRule = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
 
+export type CalendarEventType =
+  | 'general'
+  | 'birthday'
+  | 'anniversary'
+  | 'appointment'
+  | 'meeting'
+  | 'reminder'
+  | 'task'
+  | 'important'
+  | 'custom';
+
 export interface CalendarEvent {
   id: string;
   title: string;
@@ -409,15 +502,25 @@ export interface CalendarEvent {
   dateISO: string; // YYYY-MM-DD
   timeStart: string | null; // HH:mm
   timeEnd: string | null;
+  eventType?: CalendarEventType;
+  isAllDay?: boolean;
+  location?: string;
+  customIcon?: string | null;
+  priority?: PriorityLevel;
   colorHex: string;
   categoryId: string | null;
   recurrence: RecurrenceRule;
+  recurrenceInterval?: number; // every N days/weeks/months/years
+  recurrenceWeekdays?: number[]; // 0..6 (Sun..Sat)
+  recurrenceEndISO?: string | null;
   reminderMinutesBefore: number | null;
   notificationId: string | null;
   reminderOffsets?: number[];
   notificationIds?: string[];
   linkedNoteId: string | null;
   attachmentUri: string | null;
+  completedAt?: number | null;
+  snoozedUntil?: number | null;
   isImportant: boolean;
   isSample: boolean;
   createdAt: number;
@@ -505,12 +608,16 @@ export type CalendarCellDesign = 'dots' | 'pills' | 'badges' | 'minimal';
 export type WidgetKind =
   | 'quick_add'
   | 'pinned_note'
+  | 'recent_notes'
   | 'daily_journal'
   | 'sticky_notes'
   | 'checklist'
   | 'calendar'
   | 'calendar_events'
-  | 'quick_memory';
+  | 'quick_memory'
+  | 'minimal_actions'
+  | 'audio_capture'
+  | 'saved_links';
 
 export interface WidgetConfig {
   id: string;
@@ -518,12 +625,65 @@ export interface WidgetConfig {
   title: string;
   size: 'small' | 'medium' | 'large';
   backgroundColor: string;
+  accentColor?: string;
   theme: 'light' | 'dark' | 'auto';
   transparency: number; // 0..100
   cornerStyle: 'rounded' | 'pill' | 'sharp';
   showPreview: boolean;
   textSize: 'sm' | 'md' | 'lg';
+  iconStyle?: 'outline' | 'filled' | 'soft';
+  visibleShortcuts?: string[]; // ['note', 'journal', 'memory', 'checklist', 'audio', 'voice', 'link']
   boundItemId: string | null;
+}
+
+export type NoteOpenMode = 'read' | 'edit' | 'remember';
+export type VoiceTypingLanguage = 'auto' | 'hi-IN' | 'en-IN' | 'en-US' | 'hinglish';
+export type SyncTransportMode = 'hybrid' | 'wifi' | 'drive' | 'disabled';
+export type SyncFrequency =
+  | 'launch'
+  | 'resume'
+  | 'on_change'
+  | '15m'
+  | '1h'
+  | '6h'
+  | '12h'
+  | 'daily'
+  | 'weekly'
+  | 'manual';
+
+export interface StudioLayoutConfig {
+  presetId:
+    | 'classic'
+    | 'minimal'
+    | 'compact'
+    | 'spacious'
+    | 'productivity'
+    | 'journal'
+    | 'dashboard'
+    | 'custom';
+  homeSections: HomeSectionId[];
+  hiddenSections: HomeSectionId[];
+  sectionSizes: Partial<Record<HomeSectionId, 'sm' | 'md' | 'lg'>>;
+  shortcutOrder: string[];
+  desktopSidebarCollapsed?: boolean;
+  desktopSplitRatio?: number;
+  accentOverrideHex?: string | null;
+  cornerRadius: number;
+  cardPadding: number;
+  cardSpacing: number;
+  shadowStrength: number;
+  transparency: number;
+  gridColumns: 1 | 2 | 3;
+}
+
+export interface StudioProfile {
+  id: string;
+  name: string;
+  presetId: StudioLayoutConfig['presetId'];
+  config: StudioLayoutConfig;
+  isActive: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface AppSettings {
@@ -539,6 +699,7 @@ export interface AppSettings {
   cardDensity: 'compact' | 'balanced' | 'airy';
   transparencyLevel: number; // 0.4 .. 1.0
   shadowIntensity: number; // 0 .. 1.5
+  reducedMotion?: boolean;
   notesLayout: LayoutMode;
   notesPreviewMode: PreviewMode;
   notesColumns: 1 | 2 | 3;
@@ -547,9 +708,16 @@ export interface AppSettings {
   showThumbnails: boolean;
   showMetadata: boolean;
   notesSortBy: SortOrder;
+  notesPinnedFirst?: boolean;
+  folderSortOverrides?: Record<string, SortOrder>;
+  noteOpenMode?: NoteOpenMode;
+  lastNoteWasEditing?: boolean;
   primaryTabs: PrimaryTabId[];
   homeSectionsOrder: HomeSectionId[];
   hiddenHomeSections: HomeSectionId[];
+  quickShortcutsExpanded?: boolean;
+  checklistsPreviewExpanded?: boolean;
+  shortcutOrder?: string[];
   calendarWeekStart: 0 | 1 | 6; // 0=Sun, 1=Mon, 6=Sat
   calendarDefaultView: CalendarViewMode;
   calendarCellDesign: CalendarCellDesign;
@@ -559,10 +727,18 @@ export interface AppSettings {
   privacyModeHideSwitcher: boolean;
   biometricEnabled: boolean;
   protectedNotificationPreviews: boolean;
+  linkPreviewsNetworkEnabled?: boolean;
   notificationPrefs?: NotificationCategoryPrefs;
   hapticsEnabled?: boolean;
   vaultBiometricPrompted?: boolean;
   recentVaultIds?: string[];
+  voiceTypingLanguage?: VoiceTypingLanguage;
+  voiceHindiScript?: 'devanagari' | 'roman';
+  voiceOnlineConsentGranted?: boolean;
+  syncTransportMode?: SyncTransportMode;
+  syncFrequency?: SyncFrequency;
+  syncVaultOptIn?: boolean;
+  attachmentDownloadMode?: 'all' | 'on_demand' | 'wifi_only';
   googleDriveConnectedEmail?: string | null;
   googleDriveSafUri?: string | null;
   googleDriveSafName?: string | null;
@@ -577,6 +753,7 @@ export interface AppSettings {
   lastSyncedAt: number | null;
   autofillPromptDismissed?: boolean;
   birthdayDefaultReminders?: number[];
+  studioConfig?: StudioLayoutConfig;
   sampleDataDismissed: boolean;
 }
 

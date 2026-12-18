@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MySpace Notes — Calm Offline-First Notebook, Calendar & Vault</title>
+  <meta
+    name="description"
+    content="MySpace Notes is a calm, offline-first personal notebook, checklists, saved links, calendar, birthdays, voice notes and encrypted credential vault for Android and Windows."
+  />
+  <link rel="icon" type="image/png" href="./assets/myspace-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=Caveat:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Sticky Navigation -->
+  <div class="top-nav-wrap">
+    <nav class="top-nav" aria-label="Primary Navigation">
+      <a href="#top" class="brand">
+        <img src="./assets/myspace-icon.png" alt="MySpace Notes logo" />
+        <span>MySpace Notes</span>
+        <span class="version-pill">v2.0</span>
+      </a>
+      <div class="nav-links">
+        <a href="#story">Comic Tour</a>
+        <a href="#features">Features</a>
+        <a href="#sync">Hybrid Sync</a>
+        <a href="#faq">FAQ</a>
+      </div>
+      <a href="#download" class="btn btn-primary btn-sm">Download Free</a>
+    </nav>
+  </div>
+
+  <!-- Hero -->
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="speech-badge">
+            <span>Calm &bull; Offline-First &bull; Android &amp; Windows Desktop</span>
+          </div>
+          <h1>
+            A quiet, <span class="hero-highlight">private notebook</span> for everything you want to keep.
+          </h1>
+          <p class="hero-lead">
+            Write notes without lag, save web links with clean previews, track birthdays and reminders,
+            dictate in Hindi, English or Hinglish, and store passwords in an encrypted offline vault —
+            no forced cloud account, no clutter.
+          </p>
+          <div class="hero-actions">
+            <a href="#download" class="btn btn-primary">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+              Get MySpace for Android &amp; Windows
+            </a>
+            <a href="#story" class="btn btn-soft">Read the 4-Panel Story</a>
+          </div>
+          <div class="trust-row">
+            <span class="trust-item">&#10003; Saves instantly on your device</span>
+            <span class="trust-item">&#10003; End-to-end encrypted Wi-Fi &amp; Drive sync</span>
+            <span class="trust-item">&#10003; Zero ads or tracking</span>
+          </div>
+        </div>
+
+        <!-- Comic Hero Dual-Device Board -->
+        <div class="hero-board" aria-label="MySpace Notes across Desktop and Android">
+          <div class="board-label">
+            <span>Notebook + Vault on both screens</span>
+            <span style="font-size: 0.95rem; color: #3B8270;">&#9733; offline ready</span>
+          </div>
+
+          <div class="desktop-mock">
+            <div class="window-bar">
+              <span class="dot dot-coral"></span>
+              <span class="dot dot-butter"></span>
+              <span class="dot dot-sage"></span>
+              <span style="margin-left: 6px;">MySpace Notes Desktop — Split Workspace</span>
+            </div>
+            <div class="desktop-body">
+              <div class="mock-sidebar">
+                <div class="mock-nav-pill active">Notes</div>
+                <div class="mock-nav-pill">Folders</div>
+                <div class="mock-nav-pill">Links</div>
+                <div class="mock-nav-pill">Calendar</div>
+                <div class="mock-nav-pill">Audio</div>
+                <div class="mock-nav-pill">Vault</div>
+              </div>
+              <div class="mock-editor">
+                <div class="mock-tag-row">
+                  <span class="mini-tag sage">Read Mode</span>
+                  <span class="mini-tag peach">Pinned</span>
+                  <span class="mini-tag">Ctrl+Alt+N Quick Capture</span>
+                </div>
+                <strong style="font-family: var(--font-display); font-size: 1.02rem;">
+                  Weekend Garden &amp; Reading Plan
+                </strong>
+                <div style="font-size: 0.8rem; color: var(--ink-soft); line-height: 1.55;">
+                  &bull; Pick up chamomile tea &amp; sketch pad<br />
+                  &bull; Rahul&rsquo;s birthday dinner at 7 PM<br />
+                  &bull; Tap <strong>Edit</strong> only when ready to type
+                </div>
+                <div style="background: var(--bg-parchment); border: 1.5px solid var(--ink); border-radius: 10px; padding: 8px 10px; font-size: 0.74rem; display: flex; justify-content: space-between; align-items: center;">
+                  <span>Synced with Pixel via Wi-Fi QR</span>
+                  <strong style="color: var(--sage);">Code: 482 915</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="phone-overlay">
+            <div class="phone-notch"></div>
+            <div style="display: flex; align-items: center; gap: 7px; margin-bottom: 8px;">
+              <img src="./assets/myspace-mark.png" alt="" style="width: 24px; height: 24px; border-radius: 6px; border: 1.5px solid var(--ink); background: #FAF5EB;" />
+              <strong style="font-size: 0.78rem;">MySpace Mobile</strong>
+            </div>
+            <div class="phone-card">
+              <strong>Today&rsquo;s Birthday</strong><br />
+              <span>It&rsquo;s Rahul&rsquo;s birthday today. Tap to send wishes!</span>
+            </div>
+            <div class="phone-mini-pills">
+              <span>+ Note</span>
+              <span>Journal</span>
+              <span>Voice</span>
+              <span>Save Link</span>
+            </div>
+          </div>
+
+          <div class="doodle-caption">Saves offline first — always!</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Panel Comic Story -->
+    <section id="story">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Comic Walkthrough</span>
+          <h2>A calmer daily rhythm in four quiet panels</h2>
+          <p class="section-sub">
+            Built so capturing a thought, bookmarking an article, or saving a login never waits for the internet.
+          </p>
+        </div>
+
+        <div class="comic-strip">
+          <article class="comic-panel tint-peach">
+            <div class="comic-panel-top">
+              <span class="panel-num">01</span>
+              <span class="panel-hand">Panel One</span>
+            </div>
+            <div class="comic-art">
+              <svg viewBox="0 0 180 96" width="168" height="90" aria-hidden="true">
+                <rect x="24" y="10" width="84" height="76" rx="10" fill="#FFFDF8" stroke="#241D15" stroke-width="2.2"/>
+                <line x1="38" y1="30" x2="92" y2="30" stroke="#241D15" stroke-width="2.2" stroke-linecap="round"/>
+                <line x1="38" y1="45" x2="86" y2="45" stroke="#766857" stroke-width="2.2" stroke-linecap="round"/>
+                <line x1="38" y1="60" x2="76" y2="60" stroke="#766857" stroke-width="2.2" stroke-linecap="round"/>
+                <path d="M122 22 L152 12 L158 24 L128 34 Z" fill="#C67827" stroke="#241D15" stroke-width="2"/>
+                <circle cx="136" cy="64" r="14" fill="#E6EFEA" stroke="#241D15" stroke-width="2"/>
+                <path d="M130 64 L135 69 L144 59" fill="none" stroke="#241D15" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <h3>Instant Local Capture</h3>
+            <p>
+              Tap a home widget or press <kbd>Ctrl+Alt+N</kbd> on desktop. Notes, checklists, photos, and folders write directly to SQLite in milliseconds.
+            </p>
+          </article>
+
+          <article class="comic-panel tint-sage">
+            <div class="comic-panel-top">
+              <span class="panel-num">02</span>
+              <span class="panel-hand">Panel Two</span>
+            </div>
+            <div class="comic-art">
+              <svg viewBox="0 0 180 96" width="168" height="90" aria-hidden="true">
+                <rect x="20" y="18" width="140" height="60" rx="14" fill="#FFFDF8" stroke="#241D15" stroke-width="2.2"/>
+                <rect x="32" y="34" width="14" height="28" rx="6" fill="#C9653B" stroke="#241D15" stroke-width="2"/>
+                <path d="M56 48 Q64 26 72 48 T88 48 T104 48 T120 48 T136 48" fill="none" stroke="#3B8270" stroke-width="2.5" stroke-linecap="round"/>
+                <text x="58" y="69" font-size="9.5" font-weight="700" fill="#241D15">Hindi &bull; English &bull; Hinglish</text>
+              </svg>
+            </div>
+            <h3>Speak &amp; Save Links Easily</h3>
+            <p>
+              Record standalone audio memos or dictate naturally in Hindi, English, or mixed Hinglish. Paste URLs for WhatsApp-style preview cards stored offline.
+            </p>
+          </article>
+
+          <article class="comic-panel tint-sky">
+            <div class="comic-panel-top">
+              <span class="panel-num">03</span>
+              <span class="panel-hand">Panel Three</span>
+            </div>
+            <div class="comic-art">
+              <svg viewBox="0 0 180 96" width="168" height="90" aria-hidden="true">
+                <rect x="18" y="20" width="54" height="56" rx="8" fill="#FFFDF8" stroke="#241D15" stroke-width="2.2"/>
+                <rect x="30" y="32" width="12" height="12" fill="#241D15"/>
+                <rect x="48" y="32" width="12" height="12" fill="#C67827"/>
+                <rect x="30" y="50" width="30" height="12" fill="#3B8270"/>
+                <path d="M80 48 L106 48" stroke="#241D15" stroke-width="2.4" stroke-dasharray="4 3"/>
+                <rect x="114" y="18" width="48" height="60" rx="10" fill="#FFFDF8" stroke="#241D15" stroke-width="2.2"/>
+                <rect x="124" y="30" width="28" height="22" rx="4" fill="#FCECD7" stroke="#241D15" stroke-width="1.8"/>
+                <circle cx="138" cy="64" r="4" fill="#241D15"/>
+              </svg>
+            </div>
+            <h3>Pair Phone &amp; PC by QR</h3>
+            <p>
+              Scan Desktop&rsquo;s temporary QR code on your home Wi-Fi, verify the 6-digit number, and sync encrypted changes peer-to-peer or via Drive.
+            </p>
+          </article>
+
+          <article class="comic-panel">
+            <div class="comic-panel-top">
+              <span class="panel-num">04</span>
+              <span class="panel-hand">Panel Four</span>
+            </div>
+            <div class="comic-art">
+              <svg viewBox="0 0 180 96" width="168" height="90" aria-hidden="true">
+                <rect x="44" y="38" width="92" height="44" rx="10" fill="#FCECD7" stroke="#241D15" stroke-width="2.2"/>
+                <path d="M68 38 V26 A22 22 0 0 1 112 26 V38" fill="none" stroke="#241D15" stroke-width="2.4"/>
+                <circle cx="90" cy="58" r="7" fill="#C67827" stroke="#241D15" stroke-width="2"/>
+                <path d="M90 65 V73" stroke="#241D15" stroke-width="2.4" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <h3>Vault, Autofill &amp; Peace</h3>
+            <p>
+              Save logins from Android apps without switching apps, unlock in milliseconds with Fingerprint, Face Unlock or Windows Hello, and keep hidden notes private.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- All Features -->
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Everything Inside</span>
+          <h2>Crafted for daily writing, planning &amp; peace of mind</h2>
+          <p class="section-sub">
+            Filter by category to explore every tool across MySpace Notes for mobile and desktop.
+          </p>
+        </div>
+
+        <div class="filter-bar" role="tablist" aria-label="Feature Categories">
+          <button class="filter-tab active" data-filter="all" type="button">All Features</button>
+          <button class="filter-tab" data-filter="writing" type="button">Notes &amp; Writing</button>
+          <button class="filter-tab" data-filter="planning" type="button">Calendar &amp; Lists</button>
+          <button class="filter-tab" data-filter="security" type="button">Vault &amp; Sync</button>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature-card" data-category="writing">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </div>
+            <h3>Explicit Read &amp; Edit Mode</h3>
+            <p>Notes open calmly for smooth reading and text copying—no accidental edits or keyboard popups until you tap <strong>Edit</strong>.</p>
+          </article>
+
+          <article class="feature-card sage" data-category="writing">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9L9.8 3.6A2 2 0 0 0 8.4 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            </div>
+            <h3>Folders, 13 Sorts &amp; Manual Order</h3>
+            <p>See active folders right on the Notes page, hide private folders cleanly, drag to reorder, and keep creation dates intact when editing.</p>
+          </article>
+
+          <article class="feature-card butter" data-category="writing">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/></svg>
+            </div>
+            <h3>Saved Links &amp; Rich Previews</h3>
+            <p>Save articles and videos standalone or inside notes with cached thumbnails, favicons, tags, collections, and offline fallback cards.</p>
+          </article>
+
+          <article class="feature-card sky" data-category="planning">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><rect x="3" y="4" width="18" height="18" rx="3"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>
+            </div>
+            <h3>Compact Calendar &amp; Birthdays</h3>
+            <p>Defaults to clean Compact View with expandable month/week/day/agenda views, recurring reminders, and a dedicated Birthdays countdown hub.</p>
+          </article>
+
+          <article class="feature-card" data-category="planning">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            </div>
+            <h3>Fast Checklists &amp; Search</h3>
+            <p>Search titles, individual checklist tasks, due dates, and tags effortlessly. Built for thousands of items without stutter.</p>
+          </article>
+
+          <article class="feature-card sage" data-category="writing planning">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg>
+            </div>
+            <h3>Audio Notes &amp; Bilingual Voice</h3>
+            <p>Dedicated recorder + speed-controlled player with draft recovery, plus voice typing for Hindi (Devanagari/Roman), English, and Hinglish.</p>
+          </article>
+
+          <article class="feature-card butter" data-category="security">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3>Encrypted Vault &amp; Autofill</h3>
+            <p>Off-UI-thread PBKDF2 + AES-GCM encryption, true Android biometric detection, Windows Hello, and native Android Autofill save prompts.</p>
+          </article>
+
+          <article class="feature-card sky" data-category="security">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            </div>
+            <h3>MySpace Studio &amp; 12 Widgets</h3>
+            <p>Customise layout presets in MySpace Studio and use 12 rebuilt Android widgets—Quick Capture, interactive checklists, upcoming events, and links.</p>
+          </article>
+
+          <article class="feature-card" data-category="security">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="2.2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+            </div>
+            <h3>Hybrid Wi-Fi + Drive Sync</h3>
+            <p>Off by default. When enabled, uses encrypted LAN Wi-Fi first and encrypted Google Drive <code>appDataFolder</code> away from home&mdash;with automatic conflict safety.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Hybrid Sync Overview -->
+    <section id="sync">
+      <div class="container">
+        <div class="sync-banner">
+          <div>
+            <span class="kicker">Hybrid Architecture</span>
+            <h2>Synchronisation that respects your privacy and offline speed</h2>
+            <p class="section-sub" style="margin-bottom: 16px;">
+              MySpace uses a causal incremental operation log shared identically between Android and Windows.
+              No dedicated server sees your notes, and deleted notes stay deleted even after old devices reconnect.
+            </p>
+            <a href="#download" class="btn btn-soft btn-sm">Download for Phone &amp; Desktop</a>
+          </div>
+          <div class="sync-modes">
+            <div class="sync-chip-card">
+              <strong>1. Hybrid (Wi-Fi + Drive)</strong>
+              <span>Uses fast private LAN encryption nearby and falls back to encrypted Drive when away.</span>
+            </div>
+            <div class="sync-chip-card">
+              <strong>2. Local Wi-Fi Only</strong>
+              <span>Pure phone-to-PC peer transfer on your home network—zero cloud storage used.</span>
+            </div>
+            <div class="sync-chip-card">
+              <strong>3. Google Drive Only</strong>
+              <span>Client-side AES-GCM encrypted change batches stored inside hidden <code>appDataFolder</code>.</span>
+            </div>
+            <div class="sync-chip-card">
+              <strong>4. Sync Disabled</strong>
+              <span>Default setting. Strictly single-device storage with optional manual ZIP backups.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download Section for Both Devices -->
+    <section id="download">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Download MySpace Notes v2.0</span>
+          <h2>Ready for Android and Windows Desktop</h2>
+          <p class="section-sub">
+            Pick your device below. Both builds run 100% offline with zero account sign-up required.
+          </p>
+        </div>
+
+        <div class="download-grid">
+          <!-- Android Card -->
+          <div class="dl-card android">
+            <div class="dl-head">
+              <div>
+                <span class="dl-badge">Android 7.0+ &bull; v2.0.0</span>
+                <h3 style="margin-top: 8px;">MySpace Notes for Android</h3>
+              </div>
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="1.9"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="11" y1="18" x2="13" y2="18"/></svg>
+            </div>
+            <p style="margin: 0; color: var(--ink-soft); font-size: 0.94rem;">
+              Universal release APK with 12 rebuilt Home widgets, Android Autofill save prompts, biometric unlock detection, Hindi/English speech recognition, and Wi-Fi QR pairing.
+            </p>
+            <ul class="dl-specs">
+              <li><span>&#10003;</span><span>Package Size: <strong>116.9 MB</strong> (arm64-v8a, armeabi-v7a, x86, x86_64)</span></li>
+              <li><span>&#10003;</span><span>Updating from v1: Install directly <strong>without uninstalling</strong> to keep all existing notes &amp; vault entries.</span></li>
+            </ul>
+            <a
+              class="btn btn-primary"
+              href="https://github.com/infinity-me/MySpace-Notes-app/releases/download/v2.0.0/app-release.apk"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download Android APK (v2.0.0)
+            </a>
+            <div class="checksum-box">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                <strong>SHA-256 Checksum</strong>
+                <button
+                  type="button"
+                  class="filter-tab"
+                  style="padding: 3px 10px; font-size: 0.74rem;"
+                  data-copy="d6ad0a10c224c7ae07b25953e1ca3ec2eed6fd8a293a579e334d41f840c2eaf1"
+                >
+                  Copy
+                </button>
+              </div>
+              <code class="checksum-code">d6ad0a10c224c7ae07b25953e1ca3ec2eed6fd8a293a579e334d41f840c2eaf1</code>
+            </div>
+          </div>
+
+          <!-- Windows Desktop Card -->
+          <div class="dl-card desktop">
+            <div class="dl-head">
+              <div>
+                <span class="dl-badge">Windows 10 / 11 (64-bit) &bull; v2.0.0</span>
+                <h3 style="margin-top: 8px;">MySpace Notes for Windows</h3>
+              </div>
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#241D15" stroke-width="1.9"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 20h8"/><path d="M12 18v2"/></svg>
+            </div>
+            <p style="margin: 0; color: var(--ink-soft); font-size: 0.94rem;">
+              Native multi-column Electron desktop workspace powered by offline SQLite WASM, system tray + <kbd>Ctrl+Alt+N</kbd> quick capture window, Windows Hello vault, and LAN QR sync server.
+            </p>
+            <ul class="dl-specs">
+              <li><span>&#10003;</span><span>Portable Package: <strong>125.4 MB</strong> (.zip — extract &amp; run <code>MySpaceNotes.exe</code>)</span></li>
+              <li><span>&#10003;</span><span>Includes local QR code display for one-tap encrypted Wi-Fi phone pairing.</span></li>
+            </ul>
+            <a
+              class="btn btn-sage"
+              href="https://github.com/infinity-me/MySpace-Notes-app/releases/download/v2.0.0/MySpaceNotes-Windows-x64.zip"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download Windows x64 (.zip)
+            </a>
+            <div class="checksum-box">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                <strong>SHA-256 Checksum</strong>
+                <button
+                  type="button"
+                  class="filter-tab"
+                  style="padding: 3px 10px; font-size: 0.74rem;"
+                  data-copy="532cf25f321ef26ebeaae86b44a53e33dd31e11707b0bd136878095ce0ac7ac2"
+                >
+                  Copy
+                </button>
+              </div>
+              <code class="checksum-code">532cf25f321ef26ebeaae86b44a53e33dd31e11707b0bd136878095ce0ac7ac2</code>
+            </div>
+          </div>
+        </div>
+
+        <div class="release-bar">
+          <div>
+            <strong>Need an older version or full release history?</strong>
+            <div style="font-size: 0.86rem; color: var(--ink-soft);">
+              Browse GitHub Releases including <a href="https://github.com/infinity-me/MySpace-Notes-app/releases/download/v1.0.0/app-release.apk" target="_blank" rel="noopener noreferrer" style="text-decoration: underline;">Android v1.0.0 APK</a> and source code on GitHub.
+            </div>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 10px;">
+            <a
+              href="https://github.com/infinity-me/MySpace-Notes-app/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-soft btn-sm"
+            >
+              All GitHub Releases
+            </a>
+            <a
+              href="https://github.com/infinity-me/MySpace-Notes-app"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-soft btn-sm"
+            >
+              View Source Repo
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Quick Answers</span>
+          <h2>Questions people ask first</h2>
+        </div>
+
+        <div class="faq-list">
+          <div class="faq-item open">
+            <button type="button" class="faq-btn">
+              <span>Do I lose my existing notes when updating from MySpace v1 to v2?</span>
+              <span>+</span>
+            </button>
+            <div class="faq-ans">
+              No. Updating in place keeps the same Android app ID (<code>com.vellum.app</code>) and SQLite database (<code>vellum_life.db</code>). Schema upgrades run inside safe transactions without wiping user notes, credentials, attachments, or settings. Always install over the previous app rather than uninstalling first.
+            </div>
+          </div>
+
+          <div class="faq-item">
+            <button type="button" class="faq-btn">
+              <span>Do I need a Google account or internet connection to use MySpace Notes?</span>
+              <span>+</span>
+            </button>
+            <div class="faq-ans">
+              Never. Cloud sync is completely off by default. Notes, folders, checklists, audio notes, calendar events, birthdays, and vault unlocks work completely offline on your phone and desktop.
+            </div>
+          </div>
+
+          <div class="faq-item">
+            <button type="button" class="faq-btn">
+              <span>How do Android and Windows sync without a central MySpace server?</span>
+              <span>+</span>
+            </button>
+            <div class="faq-ans">
+              When both devices share Wi-Fi, you pair once using Desktop&rsquo;s temporary QR code and confirm a 6-digit verification number. Sync exchanges end-to-end encrypted deltas directly over your Wi-Fi network, or optionally through your own hidden Google Drive <code>appDataFolder</code>.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="./assets/myspace-icon.png" alt="" style="width: 28px; height: 28px; border-radius: 8px; border: 1.5px solid var(--ink);" />
+        <span><strong>MySpace Notes</strong> &mdash; Calm, private, offline-first personal space.</span>
+      </div>
+      <div style="display: flex; gap: 18px; flex-wrap: wrap;">
+        <a href="#download">Android &amp; Windows Downloads</a>
+        <a href="https://github.com/infinity-me/MySpace-Notes-app/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/infinity-me/MySpace-Notes-app" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="copyToast" role="status" aria-live="polite"></div>
+  <script src="./script.js"></script>
+</body>
+</html>

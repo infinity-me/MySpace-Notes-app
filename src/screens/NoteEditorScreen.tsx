@@ -27,6 +27,7 @@ import {
   Lock,
   MapPin,
   Palette,
+  Pencil,
   Pin,
   Plus,
   Share2,
@@ -58,8 +59,12 @@ import {
 import {
   bulkUpdateNotes,
   getNoteById,
+  recordNoteAccess,
   saveNote,
+  saveNoteRevision,
 } from '../db/notesRepo';
+import { upsertNoteLinkPreview } from '../db/linksRepo';
+import { extractUrlsFromText, fetchRichLinkPreview } from '../services/linkPreviews';
 import { listCategories, listFolders, listTags, upsertTag } from '../db/foldersRepo';
 import {
   computeWordCount,
@@ -68,9 +73,8 @@ import {
   createStoryDocument,
   DocumentHistory,
   getActiveBlocks,
-  isDoubleTapHit,
+  resolveNoteInitialEditMode,
   setActiveBlocks,
-  shouldStartNoteReadOnly,
 } from '../utils/richText';
 import { createId } from '../utils/id';
 import { toDateISO } from '../utils/date';
@@ -86,6 +90,7 @@ import { NoteThemeSheet } from '../components/editor/NoteThemeSheet';
 import { AttachmentStrip } from '../components/editor/AttachmentStrip';
 import { ExportModal } from '../components/editor/ExportModal';
 import { MorphSurface } from '../components/common/MorphSurface';
+import { VoiceTypingModal } from '../components/common/VoiceTypingModal';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -108,7 +113,7 @@ const JOURNAL_PROMPTS = [
 ];
 
 export function NoteEditorScreen() {
-  const { tokens } = useTheme();
+  const { tokens, settings, updateSettings } = useTheme();
   const { bumpNotes, bumpMeta, bumpGratitude, pushUndo, showError } = useAppData();
   const { requestAuthentication, masterKey } = useSecurity();
   const nav = useNavigation<Nav>();
@@ -161,16 +166,24 @@ export function NoteEditorScreen() {
 
   const [themeSheetOpen, setThemeSheetOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(Boolean(params.openVoiceTyping));
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
-  const [isEditing, setIsEditing] = useState<boolean>(() => !shouldStartNoteReadOnly(params.noteId));
+  const [isEditing, setIsEditing] = useState<boolean>(() =>
+    resolveNoteInitialEditMode({
+      noteId: params.noteId,
+      noteOpenMode: settings.noteOpenMode,
+      lastNoteWasEditing: settings.lastNoteWasEditing,
+    }),
+  );
   const [newChapterName, setNewChapterName] = useState('');
   const [addingChapter, setAddingChapter] = useState(false);
 
   const historyRef = useRef(new DocumentHistory());
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const scrollYRef = useRef(0);
   const titleInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
-  const pendingTitleFocusRef = useRef(false);
-  const readTapRef = useRef(0);
+  const autoFetchedUrlsRef = useRef<Set<string>>(new Set());
   const isDirtyRef = useRef(false);
   const hasPersistedRef = useRef(Boolean(params.noteId));
   const gratitudeDraftRef = useRef('');
@@ -202,7 +215,13 @@ export function NoteEditorScreen() {
 
   // Load existing note + metadata
   useEffect(() => {
-    setIsEditing(!shouldStartNoteReadOnly(params.noteId));
+    setIsEditing(
+      resolveNoteInitialEditMode({
+        noteId: params.noteId,
+        noteOpenMode: settings.noteOpenMode,
+        lastNoteWasEditing: settings.lastNoteWasEditing,
+      }),
+    );
     let active = true;
     (async () => {
       const [cats, flds, tgs] = await Promise.all([
@@ -218,6 +237,7 @@ export function NoteEditorScreen() {
       if (params.noteId) {
         const rec = await getNoteById(params.noteId, masterKey);
         if (rec && active) {
+          recordNoteAccess(rec.id).catch(() => {});
           setNoteId(rec.id);
           setKind(rec.kind);
           setTitle(rec.title);
@@ -320,6 +340,13 @@ export function NoteEditorScreen() {
       });
       hasPersistedRef.current = true;
       isDirtyRef.current = false;
+      saveNoteRevision({
+        noteId: st.noteId,
+        title: st.title,
+        document: st.document,
+        revision: Date.now(),
+        reason: forceCreate ? 'manual' : 'autosave',
+      }).catch(() => {});
       setSaveState('saved');
       bumpNotes();
       if (effectiveGratitude.length > 0) bumpGratitude();
@@ -335,26 +362,34 @@ export function NoteEditorScreen() {
     }
   }, [flushSave]);
 
-  const handleReadFieldDoubleTap = useCallback((target: 'title' | 'meta' | 'body' = 'body') => {
-    const now = Date.now();
-    if (isDoubleTapHit(readTapRef.current, now)) {
-      readTapRef.current = 0;
-      pendingTitleFocusRef.current = target === 'title';
-      setIsEditing(true);
-    } else {
-      readTapRef.current = now;
+  const enterEditMode = useCallback(() => {
+    const preservedY = scrollYRef.current;
+    setIsEditing(true);
+    if (settings.noteOpenMode === 'remember') {
+      updateSettings({ lastNoteWasEditing: true }).catch(() => {});
     }
-  }, []);
+    requestAnimationFrame(() => {
+      if (preservedY > 0) {
+        scrollViewRef.current?.scrollTo({ y: preservedY, animated: false });
+      }
+    });
+  }, [settings.noteOpenMode, updateSettings]);
 
-  useEffect(() => {
-    if (isEditing && pendingTitleFocusRef.current) {
-      pendingTitleFocusRef.current = false;
-      const t = setTimeout(() => {
-        titleInputRef.current?.focus();
-      }, 60);
-      return () => clearTimeout(t);
+  const exitEditMode = useCallback(async () => {
+    const preservedY = scrollYRef.current;
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    Keyboard.dismiss();
+    await flushSave();
+    setIsEditing(false);
+    if (settings.noteOpenMode === 'remember') {
+      updateSettings({ lastNoteWasEditing: false }).catch(() => {});
     }
-  }, [isEditing]);
+    requestAnimationFrame(() => {
+      if (preservedY > 0) {
+        scrollViewRef.current?.scrollTo({ y: preservedY, animated: false });
+      }
+    });
+  }, [flushSave, settings.noteOpenMode, updateSettings]);
 
   // Keep latest snapshot ref updated and trigger debounced autosave
   useEffect(() => {
@@ -443,6 +478,35 @@ export function NoteEditorScreen() {
     }
     setDocument((prev) => setActiveBlocks(prev, nextBlocks));
     scheduleAutosave();
+
+    // Non-blocking URL detection for WhatsApp-style inline rich link previews
+    const combinedText = nextBlocks
+      .map((b) => b.spans.map((s) => s.text).join(''))
+      .join(' ');
+    const foundUrls = extractUrlsFromText(combinedText);
+    const existingSet = new Set(links.map((l) => l.url));
+    for (const u of foundUrls) {
+      if (!existingSet.has(u) && !autoFetchedUrlsRef.current.has(u)) {
+        autoFetchedUrlsRef.current.add(u);
+        (async () => {
+          await ensureNotePersisted();
+          const meta = await fetchRichLinkPreview(u, {
+            allowNetwork: settings.linkPreviewsNetworkEnabled !== false,
+          });
+          await upsertNoteLinkPreview(noteId, {
+            url: meta.url,
+            title: meta.title,
+            description: meta.description,
+            imageUrl: meta.imageUrl ?? undefined,
+            faviconUrl: meta.faviconUrl,
+            cachedThumbUri: meta.cachedThumbUri,
+            domain: meta.domain,
+            fetchedAt: meta.fetchedAt,
+          });
+          await refreshAttachments();
+        })().catch(() => {});
+      }
+    }
   };
 
   const handleUndo = () => {
@@ -646,7 +710,7 @@ export function NoteEditorScreen() {
                 {saveState === 'saved' && isEditing && <Check size={12} color={tokens.success} />}
                 <Text style={{ color: `${noteTextColor}99`, fontSize: 11, fontWeight: '600' }}>
                   {!isEditing
-                    ? `Read mode · Double-tap text to edit`
+                    ? `Reading · ${wordCount}w`
                     : saveState === 'saving'
                     ? 'Saving…'
                     : saveState === 'saved'
@@ -657,22 +721,27 @@ export function NoteEditorScreen() {
             </View>
 
             <View style={styles.topActions}>
-              {isEditing && (hasPersistedRef.current || title.trim().length > 0 || wordCount > 0) && (
+              {!isEditing ? (
                 <Pressable
-                  onPress={async () => {
-                    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
-                    Keyboard.dismiss();
-                    await flushSave();
-                    setIsEditing(false);
-                  }}
+                  onPress={enterEditMode}
+                  style={[styles.doneEditPill, { backgroundColor: tokens.accent }]}
+                >
+                  <Pencil size={13} color={tokens.accentOnAccent} />
+                  <Text style={{ color: tokens.accentOnAccent, fontSize: 12, fontWeight: '700' }}>
+                    Edit
+                  </Text>
+                </Pressable>
+              ) : (hasPersistedRef.current || title.trim().length > 0 || wordCount > 0) ? (
+                <Pressable
+                  onPress={exitEditMode}
                   style={[styles.doneEditPill, { backgroundColor: tokens.accentSoft }]}
                 >
                   <Check size={13} color={tokens.accent} />
-                  <Text style={{ color: tokens.accent, fontSize: 11.5, fontWeight: '700' }}>
+                  <Text style={{ color: tokens.accent, fontSize: 12, fontWeight: '700' }}>
                     Done
                   </Text>
                 </Pressable>
-              )}
+              ) : null}
               <Pressable
                 onPress={() => {
                   setIsPinned((v) => !v);
@@ -712,6 +781,11 @@ export function NoteEditorScreen() {
           </View>
 
           <ScrollView
+            ref={scrollViewRef}
+            onScroll={(e) => {
+              scrollYRef.current = e.nativeEvent.contentOffset.y;
+            }}
+            scrollEventThrottle={32}
             contentContainerStyle={styles.editorPad}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
@@ -947,28 +1021,31 @@ export function NoteEditorScreen() {
                       </Text>
                     </Pressable>
                   ))}
-                  <Pressable
-                    onPress={() => {
-                      if (!isEditing) handleReadFieldDoubleTap('meta');
-                    }}
-                  >
-                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
-                      <TextInput
-                        value={eventDate ?? ''}
-                        editable={isEditing}
-                        onChangeText={(v) => {
-                          setEventDate(v);
-                          scheduleAutosave();
-                        }}
-                        placeholder="YYYY-MM-DD"
-                        placeholderTextColor={tokens.textMuted}
-                        style={[
-                          styles.dateChipInput,
-                          { backgroundColor: tokens.surfaceInset, color: tokens.text },
-                        ]}
-                      />
-                    </View>
-                  </Pressable>
+                  {isEditing ? (
+                    <TextInput
+                      value={eventDate ?? ''}
+                      onChangeText={(v) => {
+                        setEventDate(v);
+                        scheduleAutosave();
+                      }}
+                      placeholder="YYYY-MM-DD"
+                      placeholderTextColor={tokens.textMuted}
+                      style={[
+                        styles.dateChipInput,
+                        { backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    />
+                  ) : (
+                    <Text
+                      selectable
+                      style={[
+                        styles.dateChipInput,
+                        { backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    >
+                      {eventDate || 'Today'}
+                    </Text>
+                  )}
                 </View>
 
                 {!promptDismissed && (
@@ -1072,28 +1149,31 @@ export function NoteEditorScreen() {
                       ✦ {g}
                     </Text>
                   ))}
-                  <Pressable
-                    onPress={() => {
-                      if (!isEditing) handleReadFieldDoubleTap('meta');
-                    }}
-                  >
-                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
-                      <TextInput
-                        value={goalText}
-                        editable={isEditing}
-                        onChangeText={(v) => {
-                          setGoalText(v);
-                          scheduleAutosave();
-                        }}
-                        placeholder="Personal goal or habit focus…"
-                        placeholderTextColor={tokens.textMuted}
-                        style={[
-                          styles.smallField,
-                          { backgroundColor: tokens.surfaceInset, color: tokens.text, marginTop: 6 },
-                        ]}
-                      />
-                    </View>
-                  </Pressable>
+                  {isEditing ? (
+                    <TextInput
+                      value={goalText}
+                      onChangeText={(v) => {
+                        setGoalText(v);
+                        scheduleAutosave();
+                      }}
+                      placeholder="Personal goal or habit focus…"
+                      placeholderTextColor={tokens.textMuted}
+                      style={[
+                        styles.smallField,
+                        { backgroundColor: tokens.surfaceInset, color: tokens.text, marginTop: 6 },
+                      ]}
+                    />
+                  ) : goalText ? (
+                    <Text
+                      selectable
+                      style={[
+                        styles.smallField,
+                        { backgroundColor: tokens.surfaceInset, color: tokens.text, marginTop: 6 },
+                      ]}
+                    >
+                      {goalText}
+                    </Text>
+                  ) : null}
                 </View>
               </MorphSurface>
             )}
@@ -1103,53 +1183,57 @@ export function NoteEditorScreen() {
               <MorphSurface variant="card" style={styles.experienceCard}>
                 <View style={styles.expRow}>
                   <Calendar size={14} color={tokens.accent} />
-                  <Pressable
-                    style={{ flex: 1 }}
-                    onPress={() => {
-                      if (!isEditing) handleReadFieldDoubleTap('meta');
-                    }}
-                  >
-                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
-                      <TextInput
-                        value={eventDate ?? ''}
-                        editable={isEditing}
-                        onChangeText={(v) => {
-                          setEventDate(v);
-                          scheduleAutosave();
-                        }}
-                        placeholder="YYYY-MM-DD"
-                        placeholderTextColor={tokens.textMuted}
-                        style={[
-                          styles.smallField,
-                          { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
-                        ]}
-                      />
-                    </View>
-                  </Pressable>
+                  {isEditing ? (
+                    <TextInput
+                      value={eventDate ?? ''}
+                      onChangeText={(v) => {
+                        setEventDate(v);
+                        scheduleAutosave();
+                      }}
+                      placeholder="YYYY-MM-DD"
+                      placeholderTextColor={tokens.textMuted}
+                      style={[
+                        styles.smallField,
+                        { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    />
+                  ) : (
+                    <Text
+                      selectable
+                      style={[
+                        styles.smallField,
+                        { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    >
+                      {eventDate || 'Today'}
+                    </Text>
+                  )}
                   <MapPin size={14} color={tokens.accent} />
-                  <Pressable
-                    style={{ flex: 1 }}
-                    onPress={() => {
-                      if (!isEditing) handleReadFieldDoubleTap('meta');
-                    }}
-                  >
-                    <View pointerEvents={isEditing ? 'auto' : 'none'}>
-                      <TextInput
-                        value={locationName}
-                        editable={isEditing}
-                        onChangeText={(v) => {
-                          setLocationName(v);
-                          scheduleAutosave();
-                        }}
-                        placeholder="Place or city"
-                        placeholderTextColor={tokens.textMuted}
-                        style={[
-                          styles.smallField,
-                          { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
-                        ]}
-                      />
-                    </View>
-                  </Pressable>
+                  {isEditing ? (
+                    <TextInput
+                      value={locationName}
+                      onChangeText={(v) => {
+                        setLocationName(v);
+                        scheduleAutosave();
+                      }}
+                      placeholder="Place or city"
+                      placeholderTextColor={tokens.textMuted}
+                      style={[
+                        styles.smallField,
+                        { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    />
+                  ) : (
+                    <Text
+                      selectable
+                      style={[
+                        styles.smallField,
+                        { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                      ]}
+                    >
+                      {locationName || 'No location'}
+                    </Text>
+                  )}
                 </View>
                 <ScrollView
                   horizontal
@@ -1265,7 +1349,7 @@ export function NoteEditorScreen() {
               </View>
             )}
 
-            {/* Title Input (Read-only for saved notes until double-tapped) */}
+            {/* Title Input (Read-only selectable text until explicit Edit button tapped) */}
             {isEditing ? (
               <TextInput
                 ref={titleInputRef}
@@ -1295,27 +1379,26 @@ export function NoteEditorScreen() {
                 ]}
               />
             ) : (
-              <Pressable onPress={() => handleReadFieldDoubleTap('title')}>
-                <Text
-                  style={[
-                    styles.titleInput,
-                    {
-                      color: title ? noteTextColor : `${noteTextColor}66`,
-                      fontFamily: noteFont,
-                      fontSize: 25 * tokens.fontScale,
-                    },
-                  ]}
-                >
-                  {title ||
-                    (kind === 'story'
-                      ? 'Story title…'
-                      : kind === 'journal'
-                      ? 'Journal headline…'
-                      : kind === 'memory'
-                      ? 'Memory title…'
-                      : 'Untitled note')}
-                </Text>
-              </Pressable>
+              <Text
+                selectable
+                style={[
+                  styles.titleInput,
+                  {
+                    color: title ? noteTextColor : `${noteTextColor}66`,
+                    fontFamily: noteFont,
+                    fontSize: 25 * tokens.fontScale,
+                  },
+                ]}
+              >
+                {title ||
+                  (kind === 'story'
+                    ? 'Story title…'
+                    : kind === 'journal'
+                    ? 'Journal headline…'
+                    : kind === 'memory'
+                    ? 'Memory title…'
+                    : 'Untitled note')}
+              </Text>
             )}
 
             {/* Multimedia Attachments Strip */}
@@ -1353,7 +1436,7 @@ export function NoteEditorScreen() {
               onRedo={handleRedo}
               accentColor={tokens.accent}
               readOnly={!isEditing}
-              onRequestEdit={() => setIsEditing(true)}
+              onOpenVoiceTyping={() => setVoiceModalOpen(true)}
             />
           </ScrollView>
         </KeyboardAvoidingView>
@@ -1378,6 +1461,36 @@ export function NoteEditorScreen() {
         visible={exportModalOpen}
         note={exportNoteSnapshot}
         onClose={() => setExportModalOpen(false)}
+      />
+
+      <VoiceTypingModal
+        visible={voiceModalOpen}
+        title={`Voice Typing · ${kind.charAt(0).toUpperCase() + kind.slice(1)}`}
+        onClose={() => setVoiceModalOpen(false)}
+        canUndoInsertion={historyRef.current.canUndo()}
+        onUndoLastInsertion={handleUndo}
+        onInsertText={(text, mode) => {
+          if (!isEditing) enterEditMode();
+          const current = activeBlocks;
+          if (current.length === 0) {
+            handleBlocksChange([createBlock('paragraph', text)], true);
+            return;
+          }
+          if (mode === 'append') {
+            const next = [...current, createBlock('paragraph', text)];
+            handleBlocksChange(next, true);
+            return;
+          }
+          // Insert into last editable block (or create block cleanly)
+          const idx = current.length - 1;
+          const target = current[idx];
+          const existing = target.spans.map((s) => s.text).join('');
+          const joined = existing.trim() ? `${existing.trimEnd()} ${text}` : text;
+          const next = current.map((b, i) =>
+            i === idx ? { ...b, spans: [{ text: joined }] } : b,
+          );
+          handleBlocksChange(next, true);
+        }}
       />
     </View>
   );

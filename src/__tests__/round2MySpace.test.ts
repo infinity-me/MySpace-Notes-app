@@ -306,8 +306,7 @@ import {
   queryNoteListItems,
 } from '../db/notesRepo';
 import {
-  DOUBLE_TAP_WINDOW_MS,
-  isDoubleTapHit,
+  resolveNoteInitialEditMode,
   shouldStartNoteReadOnly,
 } from '../utils/richText';
 
@@ -623,14 +622,33 @@ describe('MySpace Round 2 — Core Fixes & Features', () => {
     }
   });
 
-  test('12. Saved notes default to Read mode and unlock Write mode on double-tap within window', () => {
+  test('12. Saved notes follow explicit Read/Edit mode preferences without double-tap gesture', () => {
     expect(shouldStartNoteReadOnly('note_existing_1')).toBe(true);
     expect(shouldStartNoteReadOnly(undefined)).toBe(false);
     expect(shouldStartNoteReadOnly('')).toBe(false);
 
-    expect(isDoubleTapHit(0, 1000)).toBe(false);
-    expect(isDoubleTapHit(1000, 1000 + 180)).toBe(true);
-    expect(isDoubleTapHit(1000, 1000 + DOUBLE_TAP_WINDOW_MS)).toBe(true);
-    expect(isDoubleTapHit(1000, 1000 + DOUBLE_TAP_WINDOW_MS + 1)).toBe(false);
+    expect(
+      resolveNoteInitialEditMode({ noteId: 'note_1', noteOpenMode: 'read' }),
+    ).toBe(false);
+    expect(
+      resolveNoteInitialEditMode({ noteId: 'note_1', noteOpenMode: 'edit' }),
+    ).toBe(true);
+    expect(
+      resolveNoteInitialEditMode({
+        noteId: 'note_1',
+        noteOpenMode: 'remember',
+        lastNoteWasEditing: true,
+      }),
+    ).toBe(true);
+    expect(
+      resolveNoteInitialEditMode({
+        noteId: 'note_1',
+        noteOpenMode: 'remember',
+        lastNoteWasEditing: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveNoteInitialEditMode({ noteId: undefined, noteOpenMode: 'read' }),
+    ).toBe(true);
   });
 });
