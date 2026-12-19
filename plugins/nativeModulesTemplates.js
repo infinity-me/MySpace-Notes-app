@@ -1548,6 +1548,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -1620,10 +1621,13 @@ class MySpaceSpeechModule(private val reactContext: ReactApplicationContext) :
     activeLang = languageTag.ifBlank { "en-IN" }
     mainHandler.post {
       try {
+        try { recognizer?.cancel() } catch (_: Throwable) {}
         try { recognizer?.destroy() } catch (_: Throwable) {}
-        val sr = if (preferOffline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        recognizer = null
+        val useOnDevice = preferOffline &&
+          Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
           SpeechRecognizer.isOnDeviceRecognitionAvailable(reactContext)
-        ) {
+        val sr = if (useOnDevice) {
           SpeechRecognizer.createOnDeviceSpeechRecognizer(reactContext)
         } else {
           SpeechRecognizer.createSpeechRecognizer(reactContext)
@@ -1648,20 +1652,22 @@ class MySpaceSpeechModule(private val reactContext: ReactApplicationContext) :
             emit("MySpaceSpeechState", Arguments.createMap().apply { putString("state", "processing") })
           }
           override fun onError(error: Int) {
+            val isPackMissing = error == 12 || error == 13
             val friendly = when (error) {
               SpeechRecognizer.ERROR_AUDIO -> "Microphone audio could not be captured."
               SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Please enable microphone access to use voice typing."
               SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
                 "Voice service could not connect right now."
               SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch any words. Tap mic to speak again."
-              SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice service is busy. Please try again."
+              SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice service is resetting. Tap mic in a moment."
               SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap mic to try again."
-              12, 13 -> "Offline language pack isn't ready yet on this device."
+              12, 13 -> "Offline language pack isn't downloaded on this device yet."
               else -> "Voice typing paused. Please try again."
             }
             emit("MySpaceSpeechState", Arguments.createMap().apply {
               putString("state", "error")
               putInt("errorCode", error)
+              putBoolean("needsOfflinePack", isPackMissing)
               putString("message", friendly)
             })
           }
@@ -1691,8 +1697,10 @@ class MySpaceSpeechModule(private val reactContext: ReactApplicationContext) :
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
           putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
           putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLang)
+          putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, activeLang)
           putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
           putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
           if (preferOffline) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
         recognizer = sr
@@ -1700,6 +1708,29 @@ class MySpaceSpeechModule(private val reactContext: ReactApplicationContext) :
         promise.resolve(true)
       } catch (e: Exception) {
         promise.reject("SPEECH_START_ERR", "Unable to start voice typing on this device.", e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun openOfflineSpeechSettings(promise: Promise) {
+    mainHandler.post {
+      try {
+        val intent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        reactContext.startActivity(intent)
+        promise.resolve(true)
+      } catch (_: Throwable) {
+        try {
+          val fallback = Intent(Settings.ACTION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          reactContext.startActivity(fallback)
+          promise.resolve(true)
+        } catch (_: Throwable) {
+          promise.resolve(false)
+        }
       }
     }
   }

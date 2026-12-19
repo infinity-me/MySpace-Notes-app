@@ -463,6 +463,41 @@ export function filterAndSortChecklistLists(
   });
 }
 
+export function sortChecklistItems(
+  items: ChecklistItem[],
+  sortMode: ChecklistList['sortMode'],
+  inListQuery = '',
+): ChecklistItem[] {
+  const q = inListQuery.trim().toLowerCase();
+  const filtered = q
+    ? items.filter(
+        (it) =>
+          it.text.toLowerCase().includes(q) ||
+          it.description.toLowerCase().includes(q) ||
+          it.section.toLowerCase().includes(q),
+      )
+    : [...items];
+
+  switch (sortMode) {
+    case 'alpha':
+      return filtered.sort((a, b) => a.text.localeCompare(b.text));
+    case 'completion':
+      return filtered.sort((a, b) => Number(a.completed) - Number(b.completed) || a.sortOrder - b.sortOrder);
+    case 'completed_first':
+      return filtered.sort((a, b) => Number(b.completed) - Number(a.completed) || a.sortOrder - b.sortOrder);
+    case 'priority':
+      return filtered.sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.sortOrder - b.sortOrder);
+    case 'due_date':
+      return filtered.sort((a, b) => (a.dueDate ?? '9999-99-99').localeCompare(b.dueDate ?? '9999-99-99'));
+    case 'created_desc':
+    case 'updated_desc':
+      return filtered.sort((a, b) => b.createdAt - a.createdAt);
+    case 'manual':
+    default:
+      return filtered.sort((a, b) => a.sortOrder - b.sortOrder);
+  }
+}
+
 export async function searchChecklists(query: string): Promise<ChecklistList[]> {
   const all = await listChecklists();
   return filterAndSortChecklistLists(all, { query, filter: 'all' });

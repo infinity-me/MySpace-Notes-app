@@ -444,7 +444,7 @@ export interface ChecklistList {
   tags?: string[];
   dueDate?: string | null;
   colorHex: string;
-  sortMode: 'manual' | 'alpha' | 'completion' | 'priority' | 'due_date' | 'created_desc' | 'updated_desc';
+  sortMode: 'manual' | 'alpha' | 'completion' | 'completed_first' | 'priority' | 'due_date' | 'created_desc' | 'updated_desc';
   isPinned: boolean;
   isFavourite?: boolean;
   isArchived?: boolean;
@@ -717,6 +717,7 @@ export interface AppSettings {
   hiddenHomeSections: HomeSectionId[];
   quickShortcutsExpanded?: boolean;
   checklistsPreviewExpanded?: boolean;
+  checklistSortPreference?: 'updated_desc' | 'created_desc' | 'alpha_asc' | 'completion_desc' | 'due_asc' | 'priority_desc';
   shortcutOrder?: string[];
   calendarWeekStart: 0 | 1 | 6; // 0=Sun, 1=Mon, 6=Sat
   calendarDefaultView: CalendarViewMode;

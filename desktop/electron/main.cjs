@@ -14,6 +14,7 @@ const {
 const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
+const { pathToFileURL } = require('node:url');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { createLanSyncServer } = require('./syncServer.cjs');
@@ -307,14 +308,14 @@ function registerIpcHandlers() {
     const clean = `${Date.now()}_${String(fileName).replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     const full = path.join(userDir('attachments'), clean);
     fs.writeFileSync(full, Buffer.from(byteArr));
-    return `file://${full}`;
+    return pathToFileURL(full).href;
   });
 
   ipcMain.handle('audio:save', async (_e, fileName, byteArr) => {
     const clean = `${Date.now()}_${String(fileName).replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     const full = path.join(userDir('audio'), clean);
     fs.writeFileSync(full, Buffer.from(byteArr));
-    return `file://${full}`;
+    return pathToFileURL(full).href;
   });
 
   ipcMain.handle('secure:get', (_e, key) => readSecureItem(key));
@@ -353,6 +354,57 @@ function registerIpcHandlers() {
       new Notification({ title: String(title || 'MySpace'), body: String(body || '') }).show();
     }
     return true;
+  });
+
+  ipcMain.handle('speech:listenOnce', (_e, locale) => {
+    if (process.platform !== 'win32') {
+      return Promise.resolve({ ok: false, error: 'Offline Windows voice recognition is only available on Windows.' });
+    }
+    const targetLocale = String(locale || 'en-IN').replace(/'/g, '');
+    return new Promise((resolve) => {
+      const ps = `
+        try {
+          Add-Type -AssemblyName System.Speech
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $recognizers = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+          if ($recognizers.Count -eq 0) {
+            Write-Output '{"ok":false,"error":"No Windows Speech recognizer installed in Windows Settings."}'
+            exit 0
+          }
+          $match = $recognizers | Where-Object { $_.Culture.Name -eq '${targetLocale}' } | Select-Object -First 1
+          if (-not $match) {
+            $langPrefix = ('${targetLocale}' -split '-')[0]
+            $match = $recognizers | Where-Object { $_.Culture.TwoLetterISOLanguageName -eq $langPrefix } | Select-Object -First 1
+          }
+          if (-not $match) { $match = $recognizers | Select-Object -First 1 }
+          $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine($match.Culture)
+          $engine.SetInputToDefaultAudioDevice()
+          $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+          $res = $engine.Recognize([TimeSpan]::FromSeconds(8))
+          $engine.Dispose()
+          if ($res -and $res.Text) {
+            $payload = @{ ok = $true; text = $res.Text; culture = $match.Culture.Name } | ConvertTo-Json -Compress
+            Write-Output $payload
+          } else {
+            Write-Output '{"ok":false,"error":"No speech detected. Speak clearly near your microphone and try again."}'
+          }
+        } catch {
+          Write-Output '{"ok":false,"error":"Voice recognition unavailable right now. Check Windows Speech settings."}'
+        }
+      `;
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 14000 }, (err, stdout) => {
+        if (err || !stdout) {
+          resolve({ ok: false, error: 'Voice recognition timed out or no microphone input was detected.' });
+          return;
+        }
+        try {
+          const line = stdout.trim().split(/\r?\n/).pop();
+          resolve(JSON.parse(line));
+        } catch {
+          resolve({ ok: false, error: 'Could not read spoken text.' });
+        }
+      });
+    });
   });
 
   ipcMain.handle('window:toggleFullscreen', () => {
@@ -495,9 +547,13 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     registerIpcHandlers();
-    await setupLanServer();
     createMainWindow();
     createAppTray();
+    try {
+      await setupLanServer();
+    } catch (err) {
+      console.error('[MySpace] LAN sync init warning:', err && err.message ? err.message : err);
+    }
     try {
       globalShortcut.register('CommandOrControl+Alt+N', () => openQuickCaptureWindow());
     } catch {}

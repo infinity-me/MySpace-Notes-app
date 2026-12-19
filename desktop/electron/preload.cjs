@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('myspaceDesktop', {
   secureGet: (key) => ipcRenderer.invoke('secure:get', key),
   secureSet: (key, val) => ipcRenderer.invoke('secure:set', key, val),
   verifyWindowsHello: (prompt) => ipcRenderer.invoke('auth:windowsHello', prompt),
+  listenVoiceOnce: (locale) => ipcRenderer.invoke('speech:listenOnce', locale),
   notify: (title, body) => ipcRenderer.invoke('desktop:notify', title, body),
   toggleFullscreen: () => ipcRenderer.invoke('window:toggleFullscreen'),
   openQuickCapture: () => ipcRenderer.invoke('window:quickCapture'),

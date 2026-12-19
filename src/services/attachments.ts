@@ -29,20 +29,49 @@ function ensureMediaDirs(): { attachmentsDir: Directory; thumbsDir: Directory } 
   return { attachmentsDir, thumbsDir };
 }
 
+function normalizeLocalFileUri(uri: string): string {
+  const trimmed = uri.trim();
+  if (trimmed.startsWith('/')) {
+    return `file://${trimmed}`;
+  }
+  return trimmed;
+}
+
 export async function copyUriToPrivateAttachments(
   sourceUri: string,
   preferredName: string,
 ): Promise<{ uri: string; sizeBytes: number }> {
   const { attachmentsDir } = ensureMediaDirs();
+  const normalizedSourceUri = normalizeLocalFileUri(sourceUri);
   const safeName = `${createId('file')}_${preferredName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-  const srcFile = new File(sourceUri);
+  const srcFile = new File(normalizedSourceUri);
   const destFile = new File(attachmentsDir, safeName);
+  if (!srcFile.exists) {
+    throw new Error(`Recorded or selected file is missing at ${normalizedSourceUri}`);
+  }
   try {
     await srcFile.copy(destFile);
-    return { uri: destFile.uri, sizeBytes: destFile.size || srcFile.size || 0 };
+    if (destFile.exists && (destFile.size || 0) > 0) {
+      return { uri: destFile.uri, sizeBytes: destFile.size || srcFile.size || 0 };
+    }
   } catch {
-    return { uri: sourceUri, sizeBytes: srcFile.size || 0 };
+    // Fallback to raw byte read/write below when File.copy fails across providers/cache scopes.
   }
+  try {
+    const bytes = await srcFile.bytes();
+    if (bytes && bytes.byteLength > 0) {
+      destFile.write(bytes);
+      if (destFile.exists) {
+        return { uri: destFile.uri, sizeBytes: destFile.size || bytes.byteLength };
+      }
+    }
+  } catch {
+    // If byte copy also fails, keep sourceUri only when it genuinely exists with non-zero bytes.
+  }
+  if (srcFile.exists && (srcFile.size || 0) > 0) {
+    return { uri: normalizedSourceUri, sizeBytes: srcFile.size || 0 };
+  }
+  throw new Error('Could not persist local file copy cleanly');
 }
 
 async function generateImageThumbnail(imageUri: string): Promise<string | null> {

@@ -406,3 +406,78 @@ export class DocumentHistory {
     this.future = [];
   }
 }
+
+export function insertDictatedTextAtCursor(
+  blocks: RichBlock[],
+  dictatedText: string,
+  mode: 'cursor' | 'append',
+  cursor: { blockId: string; start: number; end: number } | null,
+): RichBlock[] {
+  const clean = dictatedText.trim();
+  if (!clean) return blocks;
+  if (blocks.length === 0) {
+    return [createBlock('paragraph', clean)];
+  }
+  if (mode === 'append') {
+    return [...blocks, createBlock('paragraph', clean)];
+  }
+  const foundIdx = cursor ? blocks.findIndex((b) => b.id === cursor.blockId) : -1;
+  const idx =
+    foundIdx >= 0 && blocks[foundIdx]?.type !== 'divider'
+      ? foundIdx
+      : blocks.length - 1;
+  const target = blocks[idx];
+  const full = blockPlainText(target);
+  const clampedStart =
+    cursor && target.id === cursor.blockId
+      ? Math.max(0, Math.min(cursor.start, full.length))
+      : full.length;
+  const clampedEnd =
+    cursor && target.id === cursor.blockId
+      ? Math.max(clampedStart, Math.min(cursor.end, full.length))
+      : full.length;
+
+  const before = full.slice(0, clampedStart);
+  const after = full.slice(clampedEnd);
+  const needLeadSpace = before.length > 0 && !/\s$/.test(before);
+  const needTrailSpace = after.length > 0 && !/^\s/.test(after);
+  const inserted = `${needLeadSpace ? ' ' : ''}${clean}${needTrailSpace ? ' ' : ''}`;
+
+  if (target.spans.length <= 1) {
+    const nextText = `${before}${inserted}${after}`;
+    return blocks.map((b, i) =>
+      i === idx
+        ? { ...b, spans: [{ ...target.spans[0], text: nextText }] }
+        : b,
+    );
+  }
+
+  const nextSpans: InlineSpan[] = [];
+  let offset = 0;
+  let insertedYet = false;
+  for (const sp of target.spans) {
+    const len = sp.text.length;
+    const spEnd = offset + len;
+    if (!insertedYet && clampedStart === clampedEnd && clampedStart === offset) {
+      nextSpans.push({ ...sp, text: inserted });
+      insertedYet = true;
+    }
+    if (spEnd <= clampedStart || offset >= clampedEnd) {
+      nextSpans.push(sp);
+    } else {
+      const pre = sp.text.slice(0, Math.max(0, clampedStart - offset));
+      const post = sp.text.slice(Math.max(0, clampedEnd - offset));
+      if (pre) nextSpans.push({ ...sp, text: pre });
+      if (!insertedYet) {
+        nextSpans.push({ ...sp, text: inserted });
+        insertedYet = true;
+      }
+      if (post) nextSpans.push({ ...sp, text: post });
+    }
+    offset = spEnd;
+  }
+  if (!insertedYet) {
+    nextSpans.push({ text: inserted });
+  }
+  return blocks.map((b, i) => (i === idx ? { ...b, spans: nextSpans } : b));
+}

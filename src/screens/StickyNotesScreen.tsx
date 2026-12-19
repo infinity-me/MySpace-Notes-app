@@ -179,7 +179,7 @@ export function StickyNotesScreen() {
   const [boardMode, setBoardMode] = useState(true);
   const [editing, setEditing] = useState<StickyNote | null>(null);
   const [newRowText, setNewRowText] = useState('');
-  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceTarget, setVoiceTarget] = useState<'body' | 'checklist' | null>(null);
 
   const load = useCallback(async () => {
     setStickies(await listStickyNotes());
@@ -438,6 +438,12 @@ export function StickyNotesScreen() {
                           placeholderTextColor="#5C5646"
                           style={styles.editChkInput}
                         />
+                        <Pressable
+                          onPress={() => setVoiceTarget('checklist')}
+                          style={{ padding: 6, borderRadius: 8, backgroundColor: 'rgba(0,0,0,0.08)' }}
+                        >
+                          <Mic size={15} color="#26231C" />
+                        </Pressable>
                       </View>
                     </View>
                   ) : (
@@ -451,7 +457,7 @@ export function StickyNotesScreen() {
                         style={[styles.editBody, { flex: 1 }]}
                       />
                       <Pressable
-                        onPress={() => setVoiceOpen(true)}
+                        onPress={() => setVoiceTarget('body')}
                         style={{ padding: 8, borderRadius: 10, backgroundColor: 'rgba(0,0,0,0.08)' }}
                       >
                         <Mic size={16} color="#26231C" />
@@ -515,11 +521,19 @@ export function StickyNotesScreen() {
         </Modal>
 
         <VoiceTypingModal
-          visible={voiceOpen}
-          title="Sticky Note Voice Typing"
-          onClose={() => setVoiceOpen(false)}
+          visible={Boolean(voiceTarget)}
+          title={
+            voiceTarget === 'checklist'
+              ? 'Sticky Checklist Voice Input'
+              : 'Sticky Note Voice Typing'
+          }
+          onClose={() => setVoiceTarget(null)}
           onInsertText={(text) => {
             if (!editing) return;
+            if (voiceTarget === 'checklist') {
+              setNewRowText((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
+              return;
+            }
             setEditing({
               ...editing,
               content: editing.content.trim()

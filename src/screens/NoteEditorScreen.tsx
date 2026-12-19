@@ -26,6 +26,7 @@ import {
   Heart,
   Lock,
   MapPin,
+  Mic,
   Palette,
   Pencil,
   Pin,
@@ -73,6 +74,7 @@ import {
   createStoryDocument,
   DocumentHistory,
   getActiveBlocks,
+  insertDictatedTextAtCursor,
   resolveNoteInitialEditMode,
   setActiveBlocks,
 } from '../utils/richText';
@@ -166,7 +168,9 @@ export function NoteEditorScreen() {
 
   const [themeSheetOpen, setThemeSheetOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [voiceModalOpen, setVoiceModalOpen] = useState(Boolean(params.openVoiceTyping));
+  const [voiceTarget, setVoiceTarget] = useState<'body' | 'gratitude' | null>(
+    params.openVoiceTyping ? 'body' : null,
+  );
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [isEditing, setIsEditing] = useState<boolean>(() =>
     resolveNoteInitialEditMode({
@@ -187,6 +191,7 @@ export function NoteEditorScreen() {
   const isDirtyRef = useRef(false);
   const hasPersistedRef = useRef(Boolean(params.noteId));
   const gratitudeDraftRef = useRef('');
+  const cursorRef = useRef<{ blockId: string; start: number; end: number } | null>(null);
   const latestStateRef = useRef<{
     noteId: string;
     title: string;
@@ -1130,6 +1135,13 @@ export function NoteEditorScreen() {
                         ]}
                       />
                       <Pressable
+                        onPress={() => setVoiceTarget('gratitude')}
+                        accessibilityLabel="Voice typing for gratitude"
+                        style={[styles.tagAddBtn, { backgroundColor: tokens.accentSoft }]}
+                      >
+                        <Mic size={15} color={tokens.accent} />
+                      </Pressable>
+                      <Pressable
                         onPress={() => {
                           const txt = gratitudeInput.trim();
                           if (!txt) return;
@@ -1436,7 +1448,10 @@ export function NoteEditorScreen() {
               onRedo={handleRedo}
               accentColor={tokens.accent}
               readOnly={!isEditing}
-              onOpenVoiceTyping={() => setVoiceModalOpen(true)}
+              onOpenVoiceTyping={() => setVoiceTarget('body')}
+              onCursorChange={(c) => {
+                cursorRef.current = c;
+              }}
             />
           </ScrollView>
         </KeyboardAvoidingView>
@@ -1464,31 +1479,24 @@ export function NoteEditorScreen() {
       />
 
       <VoiceTypingModal
-        visible={voiceModalOpen}
-        title={`Voice Typing · ${kind.charAt(0).toUpperCase() + kind.slice(1)}`}
-        onClose={() => setVoiceModalOpen(false)}
+        visible={Boolean(voiceTarget)}
+        title={
+          voiceTarget === 'gratitude'
+            ? 'Voice Typing · Gratitude'
+            : `Voice Typing · ${kind.charAt(0).toUpperCase() + kind.slice(1)}`
+        }
+        onClose={() => setVoiceTarget(null)}
         canUndoInsertion={historyRef.current.canUndo()}
         onUndoLastInsertion={handleUndo}
         onInsertText={(text, mode) => {
+          if (voiceTarget === 'gratitude') {
+            const next = gratitudeInput.trim() ? `${gratitudeInput.trimEnd()} ${text}` : text;
+            setGratitudeInput(next);
+            gratitudeDraftRef.current = next;
+            return;
+          }
           if (!isEditing) enterEditMode();
-          const current = activeBlocks;
-          if (current.length === 0) {
-            handleBlocksChange([createBlock('paragraph', text)], true);
-            return;
-          }
-          if (mode === 'append') {
-            const next = [...current, createBlock('paragraph', text)];
-            handleBlocksChange(next, true);
-            return;
-          }
-          // Insert into last editable block (or create block cleanly)
-          const idx = current.length - 1;
-          const target = current[idx];
-          const existing = target.spans.map((s) => s.text).join('');
-          const joined = existing.trim() ? `${existing.trimEnd()} ${text}` : text;
-          const next = current.map((b, i) =>
-            i === idx ? { ...b, spans: [{ text: joined }] } : b,
-          );
+          const next = insertDictatedTextAtCursor(activeBlocks, text, mode, cursorRef.current);
           handleBlocksChange(next, true);
         }}
       />

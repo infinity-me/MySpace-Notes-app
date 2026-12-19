@@ -202,7 +202,7 @@ export function CalendarScreen() {
   const [notePickerOpen, setNotePickerOpen] = useState(false);
   const [customReminderMin, setCustomReminderMin] = useState('');
   const [notifWarning, setNotifWarning] = useState<string | null>(null);
-  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceField, setVoiceField] = useState<'title' | 'description' | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
   const [eventModal, setEventModal] = useState<
@@ -1689,13 +1689,24 @@ export function CalendarScreen() {
                         </View>
                       </ScrollView>
 
-                      <TextInput
-                        value={eventModal.title}
-                        onChangeText={(v) => setEventModal({ ...eventModal, title: v })}
-                        placeholder="Event title"
-                        placeholderTextColor={tokens.textMuted}
-                        style={[styles.input, { backgroundColor: tokens.surfaceInset, color: tokens.text }]}
-                      />
+                      <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                        <TextInput
+                          value={eventModal.title}
+                          onChangeText={(v) => setEventModal({ ...eventModal, title: v })}
+                          placeholder="Event or reminder title"
+                          placeholderTextColor={tokens.textMuted}
+                          style={[
+                            styles.input,
+                            { flex: 1, backgroundColor: tokens.surfaceInset, color: tokens.text },
+                          ]}
+                        />
+                        <Pressable
+                          onPress={() => setVoiceField('title')}
+                          style={[styles.iconBtn, { backgroundColor: tokens.accentSoft, marginBottom: 8 }]}
+                        >
+                          <Mic size={16} color={tokens.accent} />
+                        </Pressable>
+                      </View>
                       <View style={{ flexDirection: 'row', gap: 8, alignItems: 'flex-start' }}>
                         <TextInput
                           value={eventModal.description}
@@ -1709,7 +1720,7 @@ export function CalendarScreen() {
                           ]}
                         />
                         <Pressable
-                          onPress={() => setVoiceOpen(true)}
+                          onPress={() => setVoiceField('description')}
                           style={[styles.iconBtn, { backgroundColor: tokens.accentSoft, marginTop: 2 }]}
                         >
                           <Mic size={16} color={tokens.accent} />
@@ -2128,13 +2139,20 @@ export function CalendarScreen() {
           </Pressable>
         </Modal>
 
-        {/* Voice Typing for Event Descriptions */}
+        {/* Voice Typing for Event / Reminder Fields */}
         <VoiceTypingModal
-          visible={voiceOpen}
-          title="Voice Event Description"
-          onClose={() => setVoiceOpen(false)}
+          visible={Boolean(voiceField)}
+          title={voiceField === 'title' ? 'Voice Event Title' : 'Voice Event Description'}
+          onClose={() => setVoiceField(null)}
           onInsertText={(text) => {
             if (!eventModal) return;
+            if (voiceField === 'title') {
+              setEventModal({
+                ...eventModal,
+                title: eventModal.title.trim() ? `${eventModal.title.trimEnd()} ${text}` : text,
+              });
+              return;
+            }
             setEventModal({
               ...eventModal,
               description: eventModal.description.trim()

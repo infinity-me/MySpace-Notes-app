@@ -117,7 +117,7 @@ export function AudioNotesScreen() {
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
   const [waveWidth, setWaveWidth] = useState(220);
 
-  const player = useAudioPlayer(playingItem?.audioUri ?? '', { updateInterval: 150 });
+  const player = useAudioPlayer(playingItem?.audioUri ?? null, { updateInterval: 150 });
   const playerStatus = useAudioPlayerStatus(player);
 
   // Recorder Modal state
@@ -131,6 +131,11 @@ export function AudioNotesScreen() {
   const [recTagsText, setRecTagsText] = useState('');
   const [savingAudio, setSavingAudio] = useState(false);
   const [recError, setRecError] = useState<string | null>(null);
+  const [pendingSaveDraft, setPendingSaveDraft] = useState<{
+    uri: string;
+    durationMs: number;
+    waveform: number[];
+  } | null>(null);
 
   // Manage / Rename / Transcribe Modal
   const [manageItem, setManageItem] = useState<AudioNoteRecord | null>(null);
@@ -324,6 +329,7 @@ export function AudioNotesScreen() {
     setIsPaused(false);
     setRecDurationMs(0);
     setLiveWave([]);
+    setPendingSaveDraft(null);
     setRecError(null);
     setRecorderOpen(false);
   };
@@ -332,14 +338,31 @@ export function AudioNotesScreen() {
     if (savingAudio) return;
     setSavingAudio(true);
     setRecError(null);
+    let stoppedUri = pendingSaveDraft?.uri ?? null;
+    let durationMs = pendingSaveDraft?.durationMs ?? Math.max(recState.durationMillis || 0, lastDurationRef.current, recDurationMs);
+    let wave = pendingSaveDraft?.waveform ?? liveWave;
     try {
-      const durationMs = Math.max(recState.durationMillis || 0, lastDurationRef.current, recDurationMs);
-      const uriBeforeStop = recorder.uri ?? recState.url;
-      await recorder.stop();
-      await restorePlaybackAudioSession();
-      const finalUri = recorder.uri ?? recState.url ?? uriBeforeStop;
-      if (!finalUri) {
-        throw new Error('Recording file unavailable');
+      if (!stoppedUri) {
+        const uriBeforeStop = recorder.uri ?? recState.url;
+        await recorder.stop();
+        await restorePlaybackAudioSession();
+        stoppedUri = recorder.uri ?? recState.url ?? uriBeforeStop ?? null;
+        if (!stoppedUri) {
+          throw new Error('Recording file unavailable');
+        }
+        // Preserve recorded URI before attempting database persistence so retry never loses audio.
+        const capturedDraft = {
+          uri: stoppedUri,
+          durationMs,
+          waveform: wave,
+        };
+        setPendingSaveDraft(capturedDraft);
+        await saveInterruptedAudioDraft({
+          uri: stoppedUri,
+          durationMs,
+          waveform: wave,
+          recordedAt: Date.now(),
+        }).catch(() => {});
       }
       const tags = recTagsText
         .split(',')
@@ -347,14 +370,15 @@ export function AudioNotesScreen() {
         .filter(Boolean);
       const created = await createAudioNote({
         title: recTitleDraft.trim() || undefined,
-        tempUri: finalUri,
+        tempUri: stoppedUri,
         durationMs,
-        waveform: liveWave,
+        waveform: wave,
         folderId: recFolderId,
         categoryId: recCategoryId,
         tags,
       });
-      await saveInterruptedAudioDraft(null);
+      await saveInterruptedAudioDraft(null).catch(() => {});
+      setPendingSaveDraft(null);
       setInterruptedDraft(null);
       setRecorderOpen(false);
       setRecTitleDraft('');
@@ -967,7 +991,22 @@ export function AudioNotesScreen() {
               />
 
               <View style={styles.recControlRow}>
-                {!recState.isRecording && !isPaused ? (
+                {pendingSaveDraft ? (
+                  <>
+                    <MorphButton
+                      label="Discard"
+                      variant="soft"
+                      onPress={cancelRecording}
+                      style={{ flex: 1 }}
+                    />
+                    <MorphButton
+                      label={savingAudio ? 'Saving...' : 'Retry Save'}
+                      variant="primary"
+                      onPress={stopAndSaveRecording}
+                      style={{ flex: 1 }}
+                    />
+                  </>
+                ) : !recState.isRecording && !isPaused ? (
                   <MorphButton
                     label="Start Recording"
                     variant="primary"

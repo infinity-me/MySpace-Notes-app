@@ -18,7 +18,11 @@ export interface VoiceSessionCallbacks {
   onPartial?: (text: string, rawText: string) => void;
   onFinal?: (text: string, rawText: string) => void;
   onRms?: (normalizedAmp: number) => void;
-  onState?: (state: 'listening' | 'processing' | 'stopped' | 'error', message?: string) => void;
+  onState?: (
+    state: 'listening' | 'processing' | 'stopped' | 'error',
+    message?: string,
+    meta?: { errorCode?: number; needsOfflinePack?: boolean },
+  ) => void;
 }
 
 const MySpaceSpeech = NativeModules.MySpaceSpeech as
@@ -27,8 +31,20 @@ const MySpaceSpeech = NativeModules.MySpaceSpeech as
       startListening: (languageTag: string, preferOffline: boolean) => Promise<boolean>;
       stopListening: () => Promise<boolean>;
       cancelListening: () => Promise<boolean>;
+      openOfflineSpeechSettings?: () => Promise<boolean>;
     }
   | undefined;
+
+export async function openOfflineSpeechSettings(): Promise<boolean> {
+  if (Platform.OS === 'android' && MySpaceSpeech?.openOfflineSpeechSettings) {
+    try {
+      return await MySpaceSpeech.openOfflineSpeechSettings();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 const DEVA_VOWELS: Record<string, string> = {
   'अ': 'a',
@@ -341,12 +357,25 @@ export class VoiceTypingSession {
       );
       this.subState = emitter.addListener(
         'MySpaceSpeechState',
-        (ev: { state?: 'listening' | 'processing' | 'stopped' | 'error'; message?: string }) => {
-          callbacks.onState?.(ev.state ?? 'stopped', ev.message);
+        (ev: {
+          state?: 'listening' | 'processing' | 'stopped' | 'error';
+          message?: string;
+          errorCode?: number;
+          needsOfflinePack?: boolean;
+        }) => {
+          callbacks.onState?.(ev.state ?? 'stopped', ev.message, {
+            errorCode: ev.errorCode,
+            needsOfflinePack: ev.needsOfflinePack,
+          });
         },
       );
-      await MySpaceSpeech.startListening(locale, preferOffline);
-      return true;
+      try {
+        await MySpaceSpeech.startListening(locale, preferOffline);
+        return true;
+      } catch {
+        callbacks.onState?.('error', 'Could not start microphone voice typing. Please try again.');
+        return false;
+      }
     }
 
     // Desktop / Web Speech fallback

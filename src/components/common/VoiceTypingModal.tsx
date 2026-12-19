@@ -13,6 +13,7 @@ import { Mic, MicOff, Pause, Play, RotateCcw, Square, X } from 'lucide-react-nat
 import { useTheme } from '../../theme/ThemeContext';
 import {
   getVoiceAvailability,
+  openOfflineSpeechSettings,
   VoiceAvailability,
   VoiceLanguageMode,
   VoiceTypingSession,
@@ -71,6 +72,7 @@ export function VoiceTypingModal({
   const [committedText, setCommittedText] = useState('');
   const [partialText, setPartialText] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const [needsPackSetup, setNeedsPackSetup] = useState(false);
 
   const sessionRef = useRef<VoiceTypingSession | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -81,11 +83,18 @@ export function VoiceTypingModal({
       if (timerRef.current) clearInterval(timerRef.current);
       setListening(false);
       setPaused(false);
+      setNeedsPackSetup(false);
       return;
     }
     getVoiceAvailability().then(setAvailability).catch(() => {});
     setPartialText('');
     setStatusMsg('');
+    setNeedsPackSetup(false);
+    // Begin dictation automatically so voice typing feels immediate like a keyboard mic.
+    const t = setTimeout(() => {
+      startSession(lang, preferOffline).catch(() => {});
+    }, 180);
+    return () => clearTimeout(t);
   }, [visible]);
 
   useEffect(() => {
@@ -113,6 +122,7 @@ export function VoiceTypingModal({
       return;
     }
     setStatusMsg('');
+    setNeedsPackSetup(false);
     setPaused(false);
     setListening(true);
     if (!sessionRef.current) {
@@ -127,14 +137,16 @@ export function VoiceTypingModal({
       onRms: (norm) => {
         setWave((prev) => [...prev.slice(-23), norm]);
       },
-      onState: (state, msg) => {
+      onState: (state, msg, meta) => {
         if (state === 'error') {
           setListening(false);
           if (msg) setStatusMsg(msg);
+          setNeedsPackSetup(Boolean(meta?.needsOfflinePack));
         } else if (state === 'stopped') {
           setListening(false);
         } else if (state === 'listening') {
           setListening(true);
+          setNeedsPackSetup(false);
         }
       },
     });
@@ -282,9 +294,34 @@ export function VoiceTypingModal({
             </View>
 
             {!!statusMsg && (
-              <Text style={{ color: tokens.warning, fontSize: 12, marginBottom: 8 }}>
-                {statusMsg}
-              </Text>
+              <View style={{ marginBottom: 8 }}>
+                <Text style={{ color: tokens.warning, fontSize: 12 }}>
+                  {statusMsg}
+                </Text>
+                {needsPackSetup && (
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+                    <Pressable
+                      onPress={() => openOfflineSpeechSettings()}
+                      style={[styles.langPill, { backgroundColor: tokens.accentSoft }]}
+                    >
+                      <Text style={{ color: tokens.accent, fontSize: 11.5, fontWeight: '700' }}>
+                        Download Offline Language Pack
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => {
+                        handleToggleOnline(true);
+                        startSession(lang, false);
+                      }}
+                      style={[styles.langPill, { backgroundColor: tokens.surfaceInset }]}
+                    >
+                      <Text style={{ color: tokens.text, fontSize: 11.5, fontWeight: '700' }}>
+                        Enable Online Recognition
+                      </Text>
+                    </Pressable>
+                  </View>
+                )}
+              </View>
             )}
 
             {/* Editable Live Preview */}

@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Bold,
   BookOpen,
   Calendar as CalIcon,
@@ -21,6 +24,7 @@ import {
   Maximize2,
   Mic,
   Moon,
+  MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
@@ -29,6 +33,7 @@ import {
   Search,
   Settings,
   Sliders,
+  SlidersHorizontal,
   Sparkles,
   StickyNote as StickyIcon,
   Sun,
@@ -38,6 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AudioNoteRecord,
   BirthdayRecord,
   CalendarEvent,
   ChecklistList,
@@ -51,8 +57,11 @@ import {
 import { getDesktopDatabase, mergeIncomingDesktopSyncOps } from './desktopDb';
 import {
   createDesktopFolder,
+  deleteDesktopAudioNote,
+  deleteDesktopChecklist,
   deleteDesktopFolder,
   DesktopNoteRow,
+  listDesktopAudioNotes,
   listDesktopBirthdays,
   listDesktopChecklists,
   listDesktopEvents,
@@ -63,6 +72,8 @@ import {
   listNoteRevisionsDesktop,
   loadDesktopSettings,
   newId,
+  renameDesktopAudioNote,
+  saveDesktopAudioNote,
   saveDesktopBirthday,
   saveDesktopChecklist,
   saveDesktopEvent,
@@ -124,11 +135,20 @@ export function App() {
   const [findOpen, setFindOpen] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
   const [voiceLang, setVoiceLang] = useState<'en-IN' | 'hi-IN' | 'en-US'>('en-IN');
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
+  const draftBodyRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Feature collections state
   const [checklists, setChecklists] = useState<ChecklistList[]>([]);
   const [newChecklistTitle, setNewChecklistTitle] = useState('');
   const [newChecklistItemText, setNewChecklistItemText] = useState<Record<string, string>>({});
+  const [chkSearch, setChkSearch] = useState('');
+  const [chkFilter, setChkFilter] = useState<'all' | 'active' | 'completed' | 'pinned' | 'favourite' | 'archived'>('all');
+  const [chkSortBy, setChkSortBy] = useState<'updated_desc' | 'created_desc' | 'alpha_asc' | 'completion_desc'>('updated_desc');
+  const [chkFilterOpen, setChkFilterOpen] = useState(false);
+  const [chkSortOpen, setChkSortOpen] = useState(false);
+  const [chkMenuId, setChkMenuId] = useState<string | null>(null);
+  const [chkReorderId, setChkReorderId] = useState<string | null>(null);
   const [links, setLinks] = useState<SavedLinkRecord[]>([]);
   const [newLinkUrl, setNewLinkUrl] = useState('');
   const [newLinkTitle, setNewLinkTitle] = useState('');
@@ -140,8 +160,10 @@ export function App() {
   const [newEvDate, setNewEvDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [newBdayName, setNewBdayName] = useState('');
   const [newBdayDate, setNewBdayDate] = useState('1998-05-15');
-  const [audioClips, setAudioClips] = useState<Array<{ id: string; title: string; url: string; createdAt: number }>>([]);
+  const [audioClips, setAudioClips] = useState<AudioNoteRecord[]>([]);
   const [recordingAudio, setRecordingAudio] = useState(false);
+  const [audioStatus, setAudioStatus] = useState<string | null>(null);
+  const [recStartedAt, setRecStartedAt] = useState<number | null>(null);
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const resizingRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -166,7 +188,7 @@ export function App() {
         ? 'story'
         : 'all';
 
-    const [flds, nts, chks, lnks, evs, bdays, stks] = await Promise.all([
+    const [flds, nts, chks, lnks, evs, bdays, stks, auds] = await Promise.all([
       listDesktopFolders(),
       listDesktopNotes({
         query: searchQuery,
@@ -180,6 +202,7 @@ export function App() {
       listDesktopEvents(),
       listDesktopBirthdays(),
       listDesktopStickies(),
+      listDesktopAudioNotes(),
     ]);
     setFolders(flds);
     setNotes(nts);
@@ -188,6 +211,7 @@ export function App() {
     setEvents(evs);
     setBirthdays(bdays);
     setStickies(stks);
+    setAudioClips(auds);
     setReady(true);
   }, [section, searchQuery, smartFilter, activeFolderId, sortBy]);
 
@@ -327,30 +351,91 @@ export function App() {
     };
   }, [sidebarCollapsed]);
 
-  const startVoiceDictation = () => {
+  const applySpokenText = (txt: string, target: 'note' | 'checklist' | 'calendar' = 'note', checklistId?: string) => {
+    const clean = txt.trim();
+    if (!clean) return;
+    if (target === 'checklist' && checklistId) {
+      setNewChecklistItemText((p) => ({
+        ...p,
+        [checklistId]: p[checklistId]?.trim() ? `${p[checklistId].trimEnd()} ${clean}` : clean,
+      }));
+      return;
+    }
+    if (target === 'calendar') {
+      setNewEvTitle((prev) => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean));
+      return;
+    }
+    setIsEditingNote(true);
+    const el = draftBodyRef.current;
+    const start = el?.selectionStart ?? draftBody.length;
+    const end = el?.selectionEnd ?? start;
+    setDraftBody((prev) => {
+      const before = prev.slice(0, start);
+      const after = prev.slice(end);
+      const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+      const trail = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+      return `${before}${lead}${clean}${trail}${after}`;
+    });
+  };
+
+  const startVoiceDictation = async (
+    target: 'note' | 'checklist' | 'calendar' = 'note',
+    checklistId?: string,
+  ) => {
+    if (voiceListening) return;
+    setVoiceStatus(null);
     const w = window as unknown as {
       SpeechRecognition?: new () => any;
       webkitSpeechRecognition?: new () => any;
     };
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Ctor) return;
+
+    if (window.myspaceDesktop?.listenVoiceOnce && window.myspaceDesktop?.platform === 'win32') {
+      setVoiceListening(true);
+      setVoiceStatus('Listening via Windows Speech... Speak now');
+      try {
+        const res = await window.myspaceDesktop.listenVoiceOnce(voiceLang);
+        setVoiceListening(false);
+        if (res?.ok && res.text) {
+          setVoiceStatus(null);
+          applySpokenText(res.text, target, checklistId);
+          return;
+        }
+        setVoiceStatus(res?.error || 'No speech heard. Try speaking clearly near the mic.');
+        return;
+      } catch {
+        setVoiceListening(false);
+        setVoiceStatus('Could not access Windows Speech engine right now.');
+        return;
+      }
+    }
+
+    if (!Ctor) {
+      setVoiceStatus('Voice typing is unavailable in this window.');
+      return;
+    }
     const rec = new Ctor();
     rec.lang = voiceLang;
     rec.interimResults = false;
     setVoiceListening(true);
+    setVoiceStatus('Listening... Speak now');
     rec.onresult = (ev: any) => {
       const txt = ev.results?.[0]?.[0]?.transcript || '';
       if (txt) {
-        setIsEditingNote(true);
-        setDraftBody((prev) => (prev.trim() ? `${prev.trimEnd()} ${txt}` : txt));
+        applySpokenText(txt, target, checklistId);
+        setVoiceStatus(null);
       }
     };
     rec.onend = () => setVoiceListening(false);
-    rec.onerror = () => setVoiceListening(false);
+    rec.onerror = () => {
+      setVoiceListening(false);
+      setVoiceStatus('Voice typing requires microphone access.');
+    };
     rec.start();
   };
 
   const toggleAudioRecording = async () => {
+    setAudioStatus(null);
     if (recordingAudio && mediaRecRef.current) {
       mediaRecRef.current.stop();
       setRecordingAudio(false);
@@ -360,20 +445,55 @@ export function App() {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mr = new MediaRecorder(stream);
       const chunks: Blob[] = [];
-      mr.ondataavailable = (ev) => chunks.push(ev.data);
-      mr.onstop = () => {
-        const blob = new Blob(chunks, { type: 'audio/webm' });
-        const url = URL.createObjectURL(blob);
-        setAudioClips((prev) => [
-          { id: newId('aud'), title: `Desktop Memo ${new Date().toLocaleTimeString()}`, url, createdAt: Date.now() },
-          ...prev,
-        ]);
+      const started = Date.now();
+      setRecStartedAt(started);
+      mr.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      mr.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        try {
+          const blob = new Blob(chunks, { type: 'audio/webm' });
+          const id = newId('aud');
+          const buf = new Uint8Array(await blob.arrayBuffer());
+          const savedUri = window.myspaceDesktop?.saveAudioFile
+            ? await window.myspaceDesktop.saveAudioFile(`${id}.webm`, Array.from(buf))
+            : URL.createObjectURL(blob);
+          const now = Date.now();
+          const rec: AudioNoteRecord = {
+            id,
+            title: `Voice Note ${new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+            audioUri: savedUri,
+            durationMs: Math.max(500, now - started),
+            sizeBytes: buf.byteLength,
+            waveform: [0.3, 0.55, 0.7, 0.45, 0.65, 0.4],
+            transcript: '',
+            linkedNoteId: null,
+            folderId: null,
+            categoryId: null,
+            tags: [],
+            isPinned: false,
+            isFavourite: false,
+            isArchived: false,
+            isHidden: false,
+            isLocked: false,
+            isDeleted: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await saveDesktopAudioNote(rec);
+          setRecStartedAt(null);
+          await loadAll();
+        } catch {
+          setAudioStatus('Could not save audio recording on disk.');
+        }
       };
       mediaRecRef.current = mr;
-      mr.start();
+      mr.start(250);
       setRecordingAudio(true);
-    } catch {}
+    } catch {
+      setAudioStatus('Please allow microphone access in Windows Privacy settings to record audio.');
+    }
   };
 
   const wrapFormatting = (prefix: string, suffix: string) => {
@@ -734,7 +854,8 @@ export function App() {
                     </select>
                     <button
                       className={`btn ${voiceListening ? 'danger' : 'soft'}`}
-                      onClick={startVoiceDictation}
+                      onClick={() => startVoiceDictation('note')}
+                      title={voiceStatus || 'Dictate voice into note'}
                     >
                       <Mic size={14} /> {voiceListening ? 'Listening...' : 'Voice Type'}
                     </button>
@@ -773,6 +894,12 @@ export function App() {
                   </div>
                 )}
 
+                {voiceStatus && (
+                  <div style={{ padding: '6px 14px', fontSize: 12, color: 'var(--accent)', borderBottom: '1px solid var(--border)' }}>
+                    {voiceStatus}
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
                   <div className="scroll-y" style={{ padding: '22px 28px', maxWidth: 820, margin: '0 auto', width: '100%' }}>
                     {isEditingNote ? (
@@ -785,6 +912,7 @@ export function App() {
                           onChange={(e) => setDraftTitle(e.target.value)}
                         />
                         <textarea
+                          ref={draftBodyRef}
                           className="textarea"
                           style={{
                             minHeight: '65vh',
@@ -857,102 +985,407 @@ export function App() {
           </div>
         </>
       ) : section === 'checklists' ? (
-        <div className="scroll-y" style={{ maxWidth: 840 }}>
-          <h2>Checklists</h2>
-          <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-            <input
-              className="input"
-              placeholder="New checklist title..."
-              value={newChecklistTitle}
-              onChange={(e) => setNewChecklistTitle(e.target.value)}
-            />
-            <button
-              className="btn primary"
-              onClick={async () => {
-                if (!newChecklistTitle.trim()) return;
-                await saveDesktopChecklist({
-                  id: newId('chk'),
-                  title: newChecklistTitle.trim(),
-                  description: '',
-                  categoryId: null,
-                  colorHex: '#B57424',
-                  sortMode: 'manual',
-                  isPinned: false,
-                  linkedNoteId: null,
-                  isSample: false,
-                  items: [],
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                });
-                setNewChecklistTitle('');
-                loadAll();
-              }}
-            >
-              Create List
-            </button>
+        <div className="scroll-y" style={{ maxWidth: 920 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <h2 style={{ margin: 0 }}>Checklists</h2>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                className="input"
+                style={{ width: 220 }}
+                placeholder="New checklist title..."
+                value={newChecklistTitle}
+                onChange={(e) => setNewChecklistTitle(e.target.value)}
+                onKeyDown={async (e) => {
+                  if (e.key === 'Enter' && newChecklistTitle.trim()) {
+                    await saveDesktopChecklist({
+                      id: newId('chk'),
+                      title: newChecklistTitle.trim(),
+                      description: '',
+                      categoryId: null,
+                      colorHex: '#B57424',
+                      sortMode: 'manual',
+                      isPinned: false,
+                      linkedNoteId: null,
+                      isSample: false,
+                      items: [],
+                      createdAt: Date.now(),
+                      updatedAt: Date.now(),
+                    });
+                    setNewChecklistTitle('');
+                    loadAll();
+                  }
+                }}
+              />
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  if (!newChecklistTitle.trim()) return;
+                  await saveDesktopChecklist({
+                    id: newId('chk'),
+                    title: newChecklistTitle.trim(),
+                    description: '',
+                    categoryId: null,
+                    colorHex: '#B57424',
+                    sortMode: 'manual',
+                    isPinned: false,
+                    linkedNoteId: null,
+                    isSample: false,
+                    items: [],
+                    createdAt: Date.now(),
+                    updatedAt: Date.now(),
+                  });
+                  setNewChecklistTitle('');
+                  loadAll();
+                }}
+              >
+                <Plus size={14} /> Create List
+              </button>
+            </div>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 12 }}>
-            {checklists.map((cl) => (
-              <div key={cl.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <strong>{cl.title}</strong>
-                {cl.items.map((it) => (
-                  <label key={it.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
-                    <input
-                      type="checkbox"
-                      checked={it.completed}
-                      onChange={async () => {
-                        const updated = {
-                          ...cl,
-                          items: cl.items.map((x) => (x.id === it.id ? { ...x, completed: !x.completed } : x)),
-                        };
-                        await saveDesktopChecklist(updated);
-                        loadAll();
+
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 14, position: 'relative' }}>
+            <div style={{ position: 'relative', flex: 1 }}>
+              <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
+              <input
+                className="input"
+                style={{ paddingLeft: 30 }}
+                placeholder="Search lists or items..."
+                value={chkSearch}
+                onChange={(e) => setChkSearch(e.target.value)}
+              />
+            </div>
+            <div style={{ position: 'relative' }}>
+              <button
+                className={`btn ${chkFilter !== 'all' ? 'soft' : ''}`}
+                onClick={() => {
+                  setChkFilterOpen((v) => !v);
+                  setChkSortOpen(false);
+                }}
+              >
+                <SlidersHorizontal size={14} /> Filter{chkFilter !== 'all' ? ' •' : ''}
+              </button>
+              {chkFilterOpen && (
+                <div className="card" style={{ position: 'absolute', right: 0, top: 38, zIndex: 30, minWidth: 190, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {(
+                    [
+                      ['all', 'All Lists'],
+                      ['active', 'Active'],
+                      ['completed', 'Completed'],
+                      ['pinned', 'Pinned'],
+                      ['favourite', 'Favourites'],
+                      ['archived', 'Archived'],
+                    ] as const
+                  ).map(([fk, lbl]) => (
+                    <button
+                      key={fk}
+                      className={`btn ${chkFilter === fk ? 'primary' : ''}`}
+                      style={{ justifyContent: 'flex-start' }}
+                      onClick={() => {
+                        setChkFilter(fk);
+                        setChkFilterOpen(false);
                       }}
-                    />
-                    <span style={{ textDecoration: it.completed ? 'line-through' : 'none' }}>{it.text}</span>
-                  </label>
-                ))}
-                <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                  <input
-                    className="input"
-                    placeholder="Add task..."
-                    value={newChecklistItemText[cl.id] ?? ''}
-                    onChange={(e) => setNewChecklistItemText((p) => ({ ...p, [cl.id]: e.target.value }))}
-                  />
-                  <button
-                    className="btn soft"
-                    onClick={async () => {
-                      const txt = (newChecklistItemText[cl.id] ?? '').trim();
-                      if (!txt) return;
-                      await saveDesktopChecklist({
-                        ...cl,
-                        items: [
-                          ...cl.items,
-                          {
-                            id: newId('ci'),
-                            listId: cl.id,
-                            section: 'General',
-                            text: txt,
-                            description: '',
-                            completed: false,
-                            priority: 'medium',
-                            colorHex: null,
-                            dueDate: null,
-                            reminderAt: null,
-                            sortOrder: cl.items.length,
-                            createdAt: Date.now(),
-                          },
-                        ],
-                      });
-                      setNewChecklistItemText((p) => ({ ...p, [cl.id]: '' }));
-                      loadAll();
-                    }}
-                  >
-                    + Add
-                  </button>
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                  {chkFilter !== 'all' && (
+                    <button
+                      className="btn soft"
+                      onClick={() => {
+                        setChkFilter('all');
+                        setChkFilterOpen(false);
+                      }}
+                    >
+                      Reset Filter
+                    </button>
+                  )}
                 </div>
-              </div>
-            ))}
+              )}
+            </div>
+
+            <div style={{ position: 'relative' }}>
+              <button
+                className="btn"
+                onClick={() => {
+                  setChkSortOpen((v) => !v);
+                  setChkFilterOpen(false);
+                }}
+              >
+                <ArrowUpDown size={14} /> Sort
+              </button>
+              {chkSortOpen && (
+                <div className="card" style={{ position: 'absolute', right: 0, top: 38, zIndex: 30, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {(
+                    [
+                      ['updated_desc', 'Date Modified'],
+                      ['created_desc', 'Date Created'],
+                      ['alpha_asc', 'Title A–Z'],
+                      ['completion_desc', 'Completion %'],
+                    ] as const
+                  ).map(([sk, lbl]) => (
+                    <button
+                      key={sk}
+                      className={`btn ${chkSortBy === sk ? 'primary' : ''}`}
+                      style={{ justifyContent: 'flex-start' }}
+                      onClick={() => {
+                        setChkSortBy(sk);
+                        setChkSortOpen(false);
+                      }}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: 12 }}>
+            {checklists
+              .filter((cl) => {
+                if (chkFilter === 'archived' && !cl.isArchived) return false;
+                if (chkFilter !== 'archived' && cl.isArchived) return false;
+                const done = cl.items.filter((i) => i.completed).length;
+                const isDone = cl.items.length > 0 && done === cl.items.length;
+                if (chkFilter === 'active' && isDone) return false;
+                if (chkFilter === 'completed' && !isDone) return false;
+                if (chkFilter === 'pinned' && !cl.isPinned) return false;
+                if (chkFilter === 'favourite' && !cl.isFavourite) return false;
+                const q = chkSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  cl.title.toLowerCase().includes(q) ||
+                  cl.items.some((i) => i.text.toLowerCase().includes(q))
+                );
+              })
+              .sort((a, b) => {
+                if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+                if (chkSortBy === 'created_desc') return b.createdAt - a.createdAt;
+                if (chkSortBy === 'alpha_asc') return a.title.localeCompare(b.title);
+                if (chkSortBy === 'completion_desc') {
+                  const pa = a.items.length ? a.items.filter((i) => i.completed).length / a.items.length : 0;
+                  const pb = b.items.length ? b.items.filter((i) => i.completed).length / b.items.length : 0;
+                  return pb - pa;
+                }
+                return b.updatedAt - a.updatedAt;
+              })
+              .map((cl) => {
+                const doneCount = cl.items.filter((i) => i.completed).length;
+                const pct = cl.items.length ? Math.round((doneCount / cl.items.length) * 100) : 0;
+                const reord = chkReorderId === cl.id;
+                const displayItems =
+                  cl.sortMode === 'completion'
+                    ? [...cl.items].sort((a, b) => Number(a.completed) - Number(b.completed))
+                    : cl.sortMode === 'alpha'
+                    ? [...cl.items].sort((a, b) => a.text.localeCompare(b.text))
+                    : cl.items;
+                return (
+                  <div key={cl.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, position: 'relative' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <strong>{cl.title}</strong>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {doneCount}/{cl.items.length} done · {pct}%
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        {reord ? (
+                          <button className="btn soft" style={{ padding: '4px 8px', fontSize: 11.5 }} onClick={() => setChkReorderId(null)}>
+                            Done
+                          </button>
+                        ) : (
+                          <button
+                            className="btn"
+                            style={{ padding: 5 }}
+                            onClick={() => setChkMenuId(chkMenuId === cl.id ? null : cl.id)}
+                          >
+                            <MoreVertical size={15} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ height: 5, borderRadius: 4, background: 'var(--border)', overflow: 'hidden' }}>
+                      <div style={{ height: '100%', width: `${pct}%`, background: cl.colorHex || 'var(--accent)' }} />
+                    </div>
+
+                    {chkMenuId === cl.id && (
+                      <div className="card" style={{ position: 'absolute', right: 12, top: 44, zIndex: 25, minWidth: 185, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <button
+                          className="btn"
+                          style={{ justifyContent: 'flex-start' }}
+                          onClick={async () => {
+                            setChkMenuId(null);
+                            await saveDesktopChecklist({ ...cl, isPinned: !cl.isPinned });
+                            loadAll();
+                          }}
+                        >
+                          {cl.isPinned ? 'Unpin' : 'Pin'}
+                        </button>
+                        <button
+                          className="btn"
+                          style={{ justifyContent: 'flex-start' }}
+                          onClick={async () => {
+                            setChkMenuId(null);
+                            await saveDesktopChecklist({
+                              ...cl,
+                              sortMode: cl.sortMode === 'completion' ? 'manual' : 'completion',
+                            });
+                            loadAll();
+                          }}
+                        >
+                          Sort: {cl.sortMode === 'completion' ? 'Manual Order' : 'Pending First'}
+                        </button>
+                        <button
+                          className="btn"
+                          style={{ justifyContent: 'flex-start' }}
+                          onClick={() => {
+                            setChkMenuId(null);
+                            setChkReorderId(cl.id);
+                          }}
+                        >
+                          Reorder Items
+                        </button>
+                        {doneCount > 0 && (
+                          <button
+                            className="btn"
+                            style={{ justifyContent: 'flex-start' }}
+                            onClick={async () => {
+                              setChkMenuId(null);
+                              await saveDesktopChecklist({
+                                ...cl,
+                                items: cl.items.filter((i) => !i.completed),
+                              });
+                              loadAll();
+                            }}
+                          >
+                            Clear Completed ({doneCount})
+                          </button>
+                        )}
+                        <button
+                          className="btn danger"
+                          style={{ justifyContent: 'flex-start' }}
+                          onClick={async () => {
+                            setChkMenuId(null);
+                            await deleteDesktopChecklist(cl.id);
+                            loadAll();
+                          }}
+                        >
+                          Delete List
+                        </button>
+                      </div>
+                    )}
+
+                    {displayItems.map((it, idx) => (
+                      <div key={it.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                        <input
+                          type="checkbox"
+                          checked={it.completed}
+                          onChange={async () => {
+                            const updated = {
+                              ...cl,
+                              items: cl.items.map((x) => (x.id === it.id ? { ...x, completed: !x.completed } : x)),
+                            };
+                            await saveDesktopChecklist(updated);
+                            loadAll();
+                          }}
+                        />
+                        <span style={{ flex: 1, textDecoration: it.completed ? 'line-through' : 'none', opacity: it.completed ? 0.65 : 1 }}>
+                          {it.text}
+                        </span>
+                        {reord && (
+                          <div style={{ display: 'flex', gap: 2 }}>
+                            <button
+                              className="btn"
+                              style={{ padding: 3 }}
+                              disabled={idx === 0}
+                              onClick={async () => {
+                                const arr = [...cl.items];
+                                const cur = arr.findIndex((x) => x.id === it.id);
+                                if (cur <= 0) return;
+                                [arr[cur - 1], arr[cur]] = [arr[cur], arr[cur - 1]];
+                                await saveDesktopChecklist({
+                                  ...cl,
+                                  sortMode: 'manual',
+                                  items: arr.map((x, i) => ({ ...x, sortOrder: i })),
+                                });
+                                loadAll();
+                              }}
+                            >
+                              <ArrowUp size={12} />
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ padding: 3 }}
+                              disabled={idx === displayItems.length - 1}
+                              onClick={async () => {
+                                const arr = [...cl.items];
+                                const cur = arr.findIndex((x) => x.id === it.id);
+                                if (cur < 0 || cur >= arr.length - 1) return;
+                                [arr[cur + 1], arr[cur]] = [arr[cur], arr[cur + 1]];
+                                await saveDesktopChecklist({
+                                  ...cl,
+                                  sortMode: 'manual',
+                                  items: arr.map((x, i) => ({ ...x, sortOrder: i })),
+                                });
+                                loadAll();
+                              }}
+                            >
+                              <ArrowDown size={12} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                      <input
+                        className="input"
+                        placeholder="Add item..."
+                        value={newChecklistItemText[cl.id] ?? ''}
+                        onChange={(e) => setNewChecklistItemText((p) => ({ ...p, [cl.id]: e.target.value }))}
+                      />
+                      <button
+                        className="btn"
+                        title="Dictate checklist item"
+                        onClick={() => startVoiceDictation('checklist', cl.id)}
+                      >
+                        <Mic size={13} />
+                      </button>
+                      <button
+                        className="btn soft"
+                        onClick={async () => {
+                          const txt = (newChecklistItemText[cl.id] ?? '').trim();
+                          if (!txt) return;
+                          await saveDesktopChecklist({
+                            ...cl,
+                            items: [
+                              ...cl.items,
+                              {
+                                id: newId('ci'),
+                                listId: cl.id,
+                                section: 'General',
+                                text: txt,
+                                description: '',
+                                completed: false,
+                                priority: 'medium',
+                                colorHex: null,
+                                dueDate: null,
+                                reminderAt: null,
+                                sortOrder: cl.items.length,
+                                createdAt: Date.now(),
+                              },
+                            ],
+                          });
+                          setNewChecklistItemText((p) => ({ ...p, [cl.id]: '' }));
+                          loadAll();
+                        }}
+                      >
+                        + Add
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
           </div>
         </div>
       ) : section === 'links' ? (
@@ -1013,16 +1446,59 @@ export function App() {
       ) : section === 'audio' ? (
         <div className="scroll-y" style={{ maxWidth: 720 }}>
           <h2>Audio Notes</h2>
-          <button className={`btn ${recordingAudio ? 'danger' : 'primary'}`} onClick={toggleAudioRecording}>
-            <Mic size={15} /> {recordingAudio ? 'Stop & Save Memo' : 'Record Audio Memo Offline'}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button className={`btn ${recordingAudio ? 'danger' : 'primary'}`} onClick={toggleAudioRecording}>
+              <Mic size={15} /> {recordingAudio ? 'Stop & Save Memo' : 'Record Audio Memo Offline'}
+            </button>
+            {recordingAudio && recStartedAt && (
+              <span className="badge">Recording...</span>
+            )}
+          </div>
+          {audioStatus && (
+            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--danger)' }}>
+              {audioStatus}
+            </div>
+          )}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
-            {audioClips.map((c) => (
-              <div key={c.id} className="card">
-                <strong>{c.title}</strong>
-                <audio controls src={c.url} style={{ width: '100%', marginTop: 8 }} />
+            {audioClips.length === 0 ? (
+              <div className="card" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                No audio memos recorded yet. Recordings save offline directly to this device.
               </div>
-            ))}
+            ) : (
+              audioClips.map((c) => (
+                <div key={c.id} className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <input
+                      className="input"
+                      style={{ fontWeight: 700, border: 'none', padding: 0, background: 'transparent' }}
+                      value={c.title}
+                      onChange={(e) =>
+                        setAudioClips((prev) =>
+                          prev.map((x) => (x.id === c.id ? { ...x, title: e.target.value } : x)),
+                        )
+                      }
+                      onBlur={async () => {
+                        await renameDesktopAudioNote(c.id, c.title);
+                      }}
+                    />
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                      {Math.max(1, Math.round(c.durationMs / 1000))}s
+                    </span>
+                    <button
+                      className="btn danger"
+                      style={{ padding: 5 }}
+                      onClick={async () => {
+                        await deleteDesktopAudioNote(c.id);
+                        loadAll();
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                  <audio controls src={c.audioUri} style={{ width: '100%', marginTop: 8 }} />
+                </div>
+              ))
+            )}
           </div>
         </div>
       ) : section === 'calendar' || section === 'birthdays' ? (
@@ -1035,6 +1511,9 @@ export function App() {
           </div>
           <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <input className="input" style={{ flex: 2 }} placeholder="Event title..." value={newEvTitle} onChange={(e) => setNewEvTitle(e.target.value)} />
+            <button className="btn" title="Voice input for event" onClick={() => startVoiceDictation('calendar')}>
+              <Mic size={14} />
+            </button>
             <input className="input" style={{ flex: 1 }} type="date" value={newEvDate} onChange={(e) => setNewEvDate(e.target.value)} />
             <button
               className="btn primary"

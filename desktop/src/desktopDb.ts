@@ -24,6 +24,7 @@ declare global {
       secureGet: (key: string) => Promise<string | null>;
       secureSet: (key: string, val: string | null) => Promise<boolean>;
       verifyWindowsHello: (prompt: string) => Promise<string>;
+      listenVoiceOnce?: (locale?: string) => Promise<{ ok: boolean; text?: string; error?: string; culture?: string }>;
       notify: (title: string, body: string) => Promise<boolean>;
       toggleFullscreen: () => Promise<boolean>;
       openQuickCapture: () => Promise<boolean>;

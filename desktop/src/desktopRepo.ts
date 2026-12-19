@@ -472,6 +472,13 @@ export async function saveDesktopChecklist(list: ChecklistList): Promise<void> {
   await recordDesktopMutation('checklist', list.id, 'upsert', { ...list, updatedAt: now });
 }
 
+export async function deleteDesktopChecklist(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM checklist_items WHERE list_id = ?', [id]);
+  db.run('DELETE FROM checklist_lists WHERE id = ?', [id]);
+  await recordDesktopMutation('checklist', id, 'delete', { id });
+}
+
 export async function listDesktopLinks(): Promise<SavedLinkRecord[]> {
   const db = await getDesktopDatabase();
   const res = db.exec('SELECT * FROM saved_links WHERE is_deleted = 0 ORDER BY is_pinned DESC, updated_at DESC');
@@ -718,6 +725,30 @@ export async function saveDesktopAudioNote(rec: AudioNoteRecord): Promise<void> 
     [rec.id, rec.title, rec.audioUri, rec.durationMs, rec.sizeBytes, JSON.stringify(rec.waveform), rec.transcript, rec.createdAt, rec.updatedAt],
   );
   await persistDesktopDb();
+  try {
+    await recordDesktopMutation('audio_note', rec.id, 'upsert', rec as unknown as Record<string, unknown>);
+  } catch {
+    // Sync op queueing must never disrupt local audio storage.
+  }
+}
+
+export async function renameDesktopAudioNote(id: string, title: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  const clean = title.trim() || 'Voice Note';
+  const now = Date.now();
+  db.run('UPDATE audio_notes SET title = ?, updated_at = ? WHERE id = ?', [clean, now, id]);
+  await persistDesktopDb();
+}
+
+export async function deleteDesktopAudioNote(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM audio_notes WHERE id = ?', [id]);
+  await persistDesktopDb();
+  try {
+    await recordDesktopMutation('audio_note', id, 'delete', { id });
+  } catch {
+    // Sync op queueing must never disrupt local deletion.
+  }
 }
 
 export async function listDesktopVaultEntries(masterKey: Uint8Array): Promise<

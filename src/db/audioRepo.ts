@@ -4,7 +4,40 @@ import { AudioNoteRecord } from '../types/models';
 import { createId } from '../utils/id';
 import { createBlock } from '../utils/richText';
 import { copyUriToPrivateAttachments } from '../services/attachments';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 import { saveNote } from './notesRepo';
+
+let audioTableEnsured = false;
+
+async function ensureAudioNotesTable(): Promise<void> {
+  if (audioTableEnsured) return;
+  const db = await getDatabase();
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS audio_notes (
+      id TEXT PRIMARY KEY NOT NULL,
+      title TEXT NOT NULL DEFAULT 'Voice Recording',
+      audio_uri TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      waveform_json TEXT NOT NULL DEFAULT '[]',
+      transcript TEXT NOT NULL DEFAULT '',
+      linked_note_id TEXT,
+      folder_id TEXT,
+      category_id TEXT,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      is_favourite INTEGER NOT NULL DEFAULT 0,
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      is_hidden INTEGER NOT NULL DEFAULT 0,
+      is_locked INTEGER NOT NULL DEFAULT 0,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_audio_notes_updated ON audio_notes(is_deleted, is_archived, updated_at DESC);
+  `);
+  audioTableEnsured = true;
+}
 
 export type AudioNoteFilter =
   | 'all'
@@ -97,6 +130,7 @@ export async function listAudioNotes(opts?: {
   categoryId?: string | null;
   sort?: AudioNoteSort;
 }): Promise<AudioNoteRecord[]> {
+  await ensureAudioNotesTable();
   const db = await getDatabase();
   const filter = opts?.filter ?? 'all';
   const sort = opts?.sort ?? 'updated_desc';
@@ -159,6 +193,7 @@ export async function listAudioNotes(opts?: {
 }
 
 export async function getAudioNoteById(id: string): Promise<AudioNoteRecord | null> {
+  await ensureAudioNotesTable();
   const db = await getDatabase();
   const row = await db.getFirstAsync<AudioRow>('SELECT * FROM audio_notes WHERE id = ?', id);
   return row ? mapRow(row) : null;
@@ -177,6 +212,7 @@ export async function createAudioNote(input: {
   categoryId?: string | null;
   tags?: string[];
 }): Promise<AudioNoteRecord> {
+  await ensureAudioNotesTable();
   const db = await getDatabase();
   const now = Date.now();
   const id = input.id ?? createId('aud');
@@ -184,11 +220,13 @@ export async function createAudioNote(input: {
     input.title?.trim() ||
     `Voice Note ${new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 
-  let audioUri = input.tempUri;
+  let audioUri = input.tempUri.trim().startsWith('/')
+    ? `file://${input.tempUri.trim()}`
+    : input.tempUri.trim();
   let sizeBytes = input.sizeBytes ?? 0;
   if (!input.alreadyCopied) {
     const safeName = `${title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)}_${id.slice(-4)}.m4a`;
-    const copied = await copyUriToPrivateAttachments(input.tempUri, safeName);
+    const copied = await copyUriToPrivateAttachments(audioUri, safeName);
     audioUri = copied.uri;
     sizeBytes = copied.sizeBytes;
   }
@@ -243,6 +281,12 @@ export async function createAudioNote(input: {
     record.createdAt,
     record.updatedAt,
   );
+  // Queue background sync non-blockingly; never abort or roll back local audio persistence.
+  try {
+    enqueueLocalSyncOp('audio_note', record.id, 'upsert', record as unknown as Record<string, unknown>);
+  } catch {
+    // Non-fatal
+  }
   return record;
 }
 
@@ -280,6 +324,11 @@ export async function updateAudioNoteMeta(
     next.updatedAt,
     id,
   );
+  try {
+    enqueueLocalSyncOp('audio_note', id, 'upsert', next as unknown as Record<string, unknown>);
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function toggleAudioNoteFlag(
@@ -287,6 +336,7 @@ export async function toggleAudioNoteFlag(
   flag: 'is_pinned' | 'is_favourite' | 'is_archived' | 'is_hidden' | 'is_locked' | 'is_deleted',
   value: boolean,
 ): Promise<void> {
+  await ensureAudioNotesTable();
   const db = await getDatabase();
   await db.runAsync(
     `UPDATE audio_notes SET ${flag} = ?, updated_at = ? WHERE id = ?`,
@@ -294,6 +344,14 @@ export async function toggleAudioNoteFlag(
     Date.now(),
     id,
   );
+  try {
+    const updated = await getAudioNoteById(id);
+    if (updated) {
+      enqueueLocalSyncOp('audio_note', id, 'upsert', updated as unknown as Record<string, unknown>);
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function duplicateAudioNote(id: string): Promise<AudioNoteRecord | null> {
@@ -331,6 +389,11 @@ export async function deleteAudioNoteForever(id: string): Promise<void> {
   const existing = await getAudioNoteById(id);
   const db = await getDatabase();
   await db.runAsync('DELETE FROM audio_notes WHERE id = ?', id);
+  try {
+    enqueueLocalSyncOp('audio_note', id, 'delete', { id });
+  } catch {
+    // Non-fatal
+  }
   if (existing?.audioUri) {
     try {
       const f = new File(existing.audioUri);
@@ -375,7 +438,7 @@ export async function saveInterruptedAudioDraft(
     return;
   }
   await db.runAsync(
-    'INSERT OR REPLACE INTO app_settings (key, value_json) VALUES (?, ?)',
+    'INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)',
     DRAFT_KEY,
     JSON.stringify(draft),
   );
@@ -383,13 +446,13 @@ export async function saveInterruptedAudioDraft(
 
 export async function loadInterruptedAudioDraft(): Promise<InterruptedAudioDraft | null> {
   const db = await getDatabase();
-  const row = await db.getFirstAsync<{ value_json: string }>(
-    'SELECT value_json FROM app_settings WHERE key = ?',
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM app_settings WHERE key = ?',
     DRAFT_KEY,
   );
-  if (!row?.value_json) return null;
+  if (!row?.value) return null;
   try {
-    const parsed = JSON.parse(row.value_json) as InterruptedAudioDraft;
+    const parsed = JSON.parse(row.value) as InterruptedAudioDraft;
     if (!parsed?.uri) return null;
     try {
       const f = new File(parsed.uri);

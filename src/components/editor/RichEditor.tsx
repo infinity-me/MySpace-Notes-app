@@ -68,6 +68,7 @@ interface RichEditorProps {
   accentColor: string;
   readOnly?: boolean;
   onOpenVoiceTyping?: () => void;
+  onCursorChange?: (cursor: { blockId: string; start: number; end: number }) => void;
 }
 
 const HIGHLIGHT_COLORS = [undefined, '#FFF3B0', '#D8F3DC', '#DCE8FF', '#FFD6E0', '#EADCF8'];
@@ -194,6 +195,7 @@ export function RichEditor({
   accentColor,
   readOnly = false,
   onOpenVoiceTyping,
+  onCursorChange,
 }: RichEditorProps) {
   const { tokens } = useTheme();
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(
@@ -427,6 +429,22 @@ export function RichEditor({
       {/* Formatting Toolbar (shown only in Write mode) */}
       {!readOnly && (
         <MorphSurface variant="pill" noPadding style={styles.toolbarWrap}>
+        <View style={styles.toolbarMainRow}>
+          {onOpenVoiceTyping && (
+            <>
+              <Pressable
+                onPress={onOpenVoiceTyping}
+                accessibilityLabel="Voice typing"
+                style={[styles.voicePinBtn, { backgroundColor: tokens.accentSoft }]}
+              >
+                <Mic size={16} color={accentColor} />
+                <Text style={{ color: accentColor, fontSize: 12, fontWeight: '700' }}>
+                  Voice
+                </Text>
+              </Pressable>
+              <View style={[styles.tbSep, { backgroundColor: tokens.divider }]} />
+            </>
+          )}
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -567,14 +585,6 @@ export function RichEditor({
           <Pressable onPress={() => setLinkModalOpen(true)} style={styles.tbBtn}>
             <Link2 size={17} color={tokens.text} />
           </Pressable>
-          {onOpenVoiceTyping && (
-            <Pressable
-              onPress={onOpenVoiceTyping}
-              style={[styles.tbBtn, { backgroundColor: tokens.accentSoft }]}
-            >
-              <Mic size={17} color={accentColor} />
-            </Pressable>
-          )}
 
           <View style={[styles.tbSep, { backgroundColor: tokens.divider }]} />
 
@@ -597,6 +607,7 @@ export function RichEditor({
             <Type size={17} color={toolbarPanel === 'block' ? accentColor : tokens.text} />
           </Pressable>
         </ScrollView>
+        </View>
 
         {/* Sub-toolbar: Highlight, Text Color, Background Color, Font Size & Font Family */}
         {toolbarPanel === 'style' && (
@@ -913,11 +924,18 @@ export function RichEditor({
                     scrollEnabled={false}
                     value={hasInlineFormatting ? undefined : plain}
                     onChangeText={(txt) => handleTextChange(block, txt)}
-                    onFocus={() => setFocusedBlockId(block.id)}
+                    onFocus={() => {
+                      setFocusedBlockId(block.id);
+                      const end = plain.length;
+                      setSelection({ start: end, end });
+                      onCursorChange?.({ blockId: block.id, start: end, end });
+                    }}
                     onSelectionChange={(e) => {
+                      const sel = e.nativeEvent.selection;
                       if (focusedBlockId === block.id) {
-                        setSelection(e.nativeEvent.selection);
+                        setSelection(sel);
                       }
+                      onCursorChange?.({ blockId: block.id, start: sel.start, end: sel.end });
                     }}
                     onKeyPress={(e) => handleKeyPress(block, e.nativeEvent.key)}
                     placeholder={
@@ -1045,6 +1063,19 @@ const styles = StyleSheet.create({
   root: { flex: 1 },
   toolbarWrap: {
     marginBottom: 12,
+  },
+  toolbarMainRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 8,
+  },
+  voicePinBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
   },
   toolbarScroll: {
     flexDirection: 'row',

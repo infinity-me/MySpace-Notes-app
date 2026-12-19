@@ -71,6 +71,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   hiddenHomeSections: [],
   quickShortcutsExpanded: false,
   checklistsPreviewExpanded: false,
+  checklistSortPreference: 'updated_desc',
   shortcutOrder: DEFAULT_STUDIO_CONFIG.shortcutOrder,
   calendarWeekStart: 1,
   calendarDefaultView: 'monthly',

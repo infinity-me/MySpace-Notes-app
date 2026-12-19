@@ -296,13 +296,6 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
     updateSettings({ quickShortcutsExpanded: !settings.quickShortcutsExpanded });
   };
 
-  const toggleChecklistsPreviewExpanded = () => {
-    if (!settings.reducedMotion) {
-      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    }
-    updateSettings({ checklistsPreviewExpanded: !settings.checklistsPreviewExpanded });
-  };
-
   const moveShortcut = (id: string, dir: -1 | 1) => {
     const list = orderedShortcuts.map((s) => s.id);
     const idx = list.indexOf(id);
@@ -342,7 +335,7 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
                   hitSlop={6}
                 >
                   <Text style={{ color: tokens.accent, fontSize: 12.5, fontWeight: '700' }}>
-                    {expanded ? 'Collapse' : 'Show All'}
+                    {expanded ? 'Show Less' : 'Show All'}
                   </Text>
                   {expanded ? (
                     <ChevronUp size={15} color={tokens.accent} />
@@ -432,31 +425,16 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
               ))}
             </ScrollView>
 
-            {/* Expandable Checklists Preview Card */}
+            {/* Clean Checklists Preview */}
             {checklists.length > 0 && (
               <View style={{ marginTop: 14 }}>
-                <View style={styles.sectionHeader}>
-                  <View style={styles.sectionTitleWrap}>
-                    <CheckSquare size={15} color="#3E8473" />
-                    <Text style={[styles.sectionTitle, { color: tokens.text, fontFamily: tokens.fontFamily }]}>
-                      Checklists ({checklists.length})
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={toggleChecklistsPreviewExpanded}
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                  >
-                    <Text style={{ color: tokens.accent, fontSize: 12.5, fontWeight: '700' }}>
-                      {settings.checklistsPreviewExpanded ? 'Collapse' : 'Expand'}
-                    </Text>
-                    {settings.checklistsPreviewExpanded ? (
-                      <ChevronUp size={15} color={tokens.accent} />
-                    ) : (
-                      <ChevronDown size={15} color={tokens.accent} />
-                    )}
-                  </Pressable>
-                </View>
-                {(settings.checklistsPreviewExpanded ? checklists : checklists.slice(0, 2)).map((cl) => {
+                {renderSectionHeader(
+                  'Checklists',
+                  <CheckSquare size={15} color="#3E8473" />,
+                  'Open',
+                  () => nav.navigate('Checklists', {}),
+                )}
+                {checklists.slice(0, 2).map((cl) => {
                   const done = cl.items.filter((it) => it.completed).length;
                   const pct = cl.items.length > 0 ? Math.round((done / cl.items.length) * 100) : 0;
                   return (
@@ -472,11 +450,6 @@ export function HomeScreen({ onOpenQuickCreate }: { onOpenQuickCreate?: () => vo
                             {done}/{cl.items.length} · {pct}%
                           </Text>
                         </View>
-                        {settings.checklistsPreviewExpanded && cl.items.slice(0, 3).map((it) => (
-                          <Text key={it.id} style={{ color: tokens.textSecondary, fontSize: 12, marginTop: 3 }} numberOfLines={1}>
-                            {it.completed ? '☑' : '☐'} {it.text}
-                          </Text>
-                        ))}
                       </MorphSurface>
                     </Pressable>
                   );

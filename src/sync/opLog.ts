@@ -671,6 +671,37 @@ async function applySingleOperationToLocalTables(
     return { conflictCreated: false };
   }
 
+  if (op.entityType === 'audio_note') {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO audio_notes (
+        id, title, audio_uri, duration_ms, size_bytes, waveform_json, transcript,
+        linked_note_id, folder_id, category_id, tags_json,
+        is_pinned, is_favourite, is_archived, is_hidden, is_locked, is_deleted,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      op.entityId,
+      String(p.title ?? 'Voice Recording'),
+      String(p.audioUri ?? ''),
+      Number(p.durationMs ?? 0),
+      Number(p.sizeBytes ?? 0),
+      JSON.stringify(p.waveform ?? []),
+      String(p.transcript ?? ''),
+      (p.linkedNoteId as string | null) ?? null,
+      (p.folderId as string | null) ?? null,
+      (p.categoryId as string | null) ?? null,
+      JSON.stringify(p.tags ?? []),
+      p.isPinned ? 1 : 0,
+      p.isFavourite ? 1 : 0,
+      p.isArchived ? 1 : 0,
+      p.isHidden ? 1 : 0,
+      p.isLocked ? 1 : 0,
+      p.isDeleted ? 1 : 0,
+      Number(p.createdAt ?? op.createdAt),
+      Number(p.updatedAt ?? op.createdAt),
+    );
+    return { conflictCreated: false };
+  }
+
   return { conflictCreated: false };
 }
 
