@@ -128,6 +128,7 @@ export function ChecklistsScreen() {
 
   // Active list & item UI state
   const [activeListId, setActiveListId] = useState<string | null>(route.params?.listId ?? null);
+  const [listBarExpanded, setListBarExpanded] = useState(false);
   const [inListSearchOpen, setInListSearchOpen] = useState(false);
   const [inListQuery, setInListQuery] = useState('');
   const [reorderMode, setReorderMode] = useState(false);
@@ -422,46 +423,112 @@ export function ChecklistsScreen() {
             </Pressable>
           </View>
 
-          {/* 3. Clean Checklist Selection Area */}
+          {/* 3. Clean Expandable Checklist Selection Area */}
           {filteredLists.length > 0 && (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.listsStrip}
-              style={{ maxHeight: 44 }}
-            >
-              {filteredLists.map((l) => {
-                const active = activeList?.id === l.id;
-                const listPct = getChecklistCompletionPct(l);
-                return (
+            <View style={styles.listSelectorWrap}>
+              {listBarExpanded ? (
+                <View style={styles.listsGrid}>
+                  {filteredLists.map((l) => {
+                    const active = activeList?.id === l.id;
+                    const listPct = getChecklistCompletionPct(l);
+                    return (
+                      <Pressable
+                        key={l.id}
+                        onPress={() => {
+                          setActiveListId(l.id);
+                          setReorderMode(false);
+                        }}
+                        style={[
+                          styles.listPill,
+                          {
+                            backgroundColor: active ? l.colorHex : tokens.surface,
+                            borderColor: active ? l.colorHex : tokens.border,
+                            borderRadius: tokens.radiusSm,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? '#FFF' : tokens.text,
+                            fontWeight: '700',
+                            fontSize: 13,
+                          }}
+                        >
+                          {l.title} · {listPct}%
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                   <Pressable
-                    key={l.id}
-                    onPress={() => {
-                      setActiveListId(l.id);
-                      setReorderMode(false);
-                    }}
+                    onPress={() => setListBarExpanded(false)}
+                    accessibilityLabel="Collapse checklists bar"
                     style={[
-                      styles.listPill,
-                      {
-                        backgroundColor: active ? l.colorHex : tokens.surface,
-                        borderColor: active ? l.colorHex : tokens.border,
-                        borderRadius: tokens.radiusSm,
-                      },
+                      styles.listExpandBtn,
+                      { backgroundColor: tokens.accentSoft, borderColor: tokens.accent, borderRadius: tokens.radiusSm },
                     ]}
                   >
-                    <Text
-                      style={{
-                        color: active ? '#FFF' : tokens.text,
-                        fontWeight: '700',
-                        fontSize: 13,
-                      }}
-                    >
-                      {l.title} · {listPct}%
-                    </Text>
+                    <ChevronUp size={15} color={tokens.accent} />
+                    <Text style={{ color: tokens.accent, fontWeight: '700', fontSize: 12 }}>Less</Text>
                   </Pressable>
-                );
-              })}
-            </ScrollView>
+                </View>
+              ) : (
+                <View style={styles.listsBarRow}>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.listsStripCompact}
+                    style={{ flex: 1, maxHeight: 42 }}
+                  >
+                    {filteredLists.map((l) => {
+                      const active = activeList?.id === l.id;
+                      const listPct = getChecklistCompletionPct(l);
+                      return (
+                        <Pressable
+                          key={l.id}
+                          onPress={() => {
+                            setActiveListId(l.id);
+                            setReorderMode(false);
+                          }}
+                          style={[
+                            styles.listPill,
+                            {
+                              backgroundColor: active ? l.colorHex : tokens.surface,
+                              borderColor: active ? l.colorHex : tokens.border,
+                              borderRadius: tokens.radiusSm,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: active ? '#FFF' : tokens.text,
+                              fontWeight: '700',
+                              fontSize: 13,
+                            }}
+                          >
+                            {l.title} · {listPct}%
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                  {filteredLists.length > 1 && (
+                    <Pressable
+                      onPress={() => setListBarExpanded(true)}
+                      accessibilityLabel="Expand checklists bar"
+                      style={[
+                        styles.listExpandBtn,
+                        { backgroundColor: tokens.surface, borderColor: tokens.border, borderRadius: tokens.radiusSm },
+                      ]}
+                    >
+                      <ChevronDown size={15} color={tokens.textSecondary} />
+                      <Text style={{ color: tokens.textSecondary, fontWeight: '700', fontSize: 12 }}>
+                        {filteredLists.length}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              )}
+            </View>
           )}
 
           {!activeList ? (
@@ -1476,10 +1543,34 @@ const styles = StyleSheet.create({
     height: 7,
     borderRadius: 4,
   },
-  listsStrip: {
+  listSelectorWrap: {
     paddingHorizontal: 16,
+    marginBottom: 4,
+  },
+  listsBarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  listsStripCompact: {
+    paddingVertical: 2,
     gap: 8,
     alignItems: 'center',
+  },
+  listsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingVertical: 2,
+    alignItems: 'center',
+  },
+  listExpandBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderWidth: 1,
   },
   listPill: {
     paddingHorizontal: 13,

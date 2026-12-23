@@ -1714,7 +1714,7 @@ export function SettingsCategoryScreen() {
                     MySpace
                   </Text>
                   <Text style={{ color: tokens.textSecondary, fontSize: 12.5, marginTop: 2 }}>
-                    Offline-first Notes, Links, Audio, Calendar, Birthdays & Vault · V2.0
+                    Offline-first Notes, Links, Audio, Calendar, Birthdays & Vault · v2.2.0
                   </Text>
                 </View>
               </View>

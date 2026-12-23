@@ -265,7 +265,7 @@ export async function buildBackupZipBytes(options?: {
   const manifest: BackupManifest = {
     format: 'myspace-zip-v2',
     appName: 'MySpace',
-    appVersion: '1.0.0',
+    appVersion: '2.2.0',
     exportedAt: archivePayload.exportedAt,
     encryptedSensitive: hasPassphrase,
     counts,

@@ -31,6 +31,7 @@ export interface PairingQrPayload {
   xPub: string;
   challenge: string;
   host: string;
+  hosts?: string[];
   port: number;
   expiresAt: number;
 }
@@ -128,7 +129,11 @@ export function createPairingQrSession(
   host: string,
   port: number,
   ttlMs: number = 5 * 60_000,
+  hosts?: string[],
 ): PairingQrPayload {
+  const uniqueHosts = Array.from(
+    new Set([host, ...(hosts ?? [])].map((h) => h.trim()).filter(Boolean)),
+  );
   return {
     v: 2,
     deviceId: identity.deviceId,
@@ -137,7 +142,8 @@ export function createPairingQrSession(
     edPub: identity.ed25519PublicB64,
     xPub: identity.x25519PublicB64,
     challenge: bytesToHex(randomBytesPortable(24)),
-    host,
+    host: uniqueHosts[0] || host,
+    hosts: uniqueHosts,
     port,
     expiresAt: Date.now() + ttlMs,
   };
@@ -156,6 +162,9 @@ export function encodePairingQrUri(payload: PairingQrPayload): string {
     port: String(payload.port),
     expiresAt: String(payload.expiresAt),
   });
+  if (payload.hosts && payload.hosts.length > 1) {
+    params.set('hosts', payload.hosts.join(','));
+  }
   return `myspace://pair?${params.toString()}`;
 }
 
@@ -179,6 +188,10 @@ export function decodePairingQrUri(
     const xPub = params.get('xPub') ?? '';
     const challenge = params.get('challenge') ?? '';
     const host = params.get('host') ?? '';
+    const hostsRaw = params.get('hosts') ?? '';
+    const hosts = Array.from(
+      new Set([host, ...hostsRaw.split(',')].map((h) => h.trim()).filter(Boolean)),
+    );
     const port = Number(params.get('port') ?? '0');
     const expiresAt = Number(params.get('expiresAt') ?? '0');
 
@@ -190,7 +203,7 @@ export function decodePairingQrUri(
     }
     return {
       ok: true,
-      payload: { v: 2, deviceId, deviceName, platform, edPub, xPub, challenge, host, port, expiresAt },
+      payload: { v: 2, deviceId, deviceName, platform, edPub, xPub, challenge, host, hosts, port, expiresAt },
     };
   } catch {
     return { ok: false, error: 'Unable to read pairing code.' };
@@ -276,15 +289,80 @@ export function generateAccountSyncKey(): Uint8Array {
   return randomBytesPortable(32);
 }
 
+async function derivePbkdf2Sha256Fast(
+  passphrase: string,
+  salt: Uint8Array,
+  iterations = 100_000,
+): Promise<Uint8Array> {
+  // 1. WebCrypto subtle (Electron renderer, Chrome, modern runtimes)
+  const subtle = (globalThis as { crypto?: { subtle?: SubtleCrypto } }).crypto?.subtle;
+  if (subtle?.importKey && subtle?.deriveBits) {
+    try {
+      const baseKey = await subtle.importKey(
+        'raw',
+        new TextEncoder().encode(passphrase),
+        'PBKDF2',
+        false,
+        ['deriveBits'],
+      );
+      const saltCopy = new Uint8Array(salt);
+      const bits = await subtle.deriveBits(
+        { name: 'PBKDF2', salt: saltCopy.buffer, iterations, hash: 'SHA-256' },
+        baseKey,
+        256,
+      );
+      return new Uint8Array(bits);
+    } catch {
+      // Fall through cleanly
+    }
+  }
+
+  // 2. Native Node crypto in Electron main / Jest test runner
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const nodeCrypto = require('node:crypto') as typeof import('node:crypto');
+    if (typeof nodeCrypto.pbkdf2 === 'function') {
+      return await new Promise<Uint8Array>((resolve, reject) => {
+        nodeCrypto.pbkdf2(passphrase, Buffer.from(salt), iterations, 32, 'sha256', (err, dk) => {
+          if (err) reject(err);
+          else resolve(new Uint8Array(dk));
+        });
+      });
+    }
+  } catch {
+    // Not in Node runtime
+  }
+
+  // 3. Android native MySpaceCrypto off-UI-thread PBKDF2
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const rn = require('react-native') as { NativeModules?: { MySpaceCrypto?: { pbkdf2Sha256?: (p: string, s: string, c: number) => Promise<string> } }; Platform?: { OS?: string } };
+    if (rn?.Platform?.OS === 'android' && rn?.NativeModules?.MySpaceCrypto?.pbkdf2Sha256) {
+      const b64 = await rn.NativeModules.MySpaceCrypto.pbkdf2Sha256(
+        passphrase,
+        bytesToB64(salt),
+        iterations,
+      );
+      return b64ToBytes(b64);
+    }
+  } catch {
+    // Ignore when RN not loaded
+  }
+
+  // 4. Cooperative non-blocking pure-JS fallback preserving 100k iterations
+  return pbkdf2Async(sha256, passphrase, salt, {
+    c: iterations,
+    dkLen: 32,
+    asyncTick: 16,
+  });
+}
+
 export async function wrapAccountSyncKeyWithPassphrase(
   syncKey32: Uint8Array,
   passphrase: string,
 ): Promise<string> {
   const salt = randomBytesPortable(16);
-  const wrappingKey = await pbkdf2Async(sha256, passphrase, salt, {
-    c: 100_000,
-    dkLen: 32,
-  });
+  const wrappingKey = await derivePbkdf2Sha256Fast(passphrase, salt, 100_000);
   const nonce = randomBytesPortable(12);
   const sealed = gcm(wrappingKey, nonce).encrypt(syncKey32);
   return JSON.stringify({
@@ -304,9 +382,6 @@ export async function unwrapAccountSyncKeyWithPassphrase(
     nonce: string;
     sealed: string;
   };
-  const wrappingKey = await pbkdf2Async(sha256, passphrase, b64ToBytes(parsed.salt), {
-    c: 100_000,
-    dkLen: 32,
-  });
+  const wrappingKey = await derivePbkdf2Sha256Fast(passphrase, b64ToBytes(parsed.salt), 100_000);
   return gcm(wrappingKey, b64ToBytes(parsed.nonce)).decrypt(b64ToBytes(parsed.sealed));
 }

@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('myspaceDesktop', {
   saveAudioFile: (fileName, bytes) => ipcRenderer.invoke('audio:save', fileName, bytes),
   secureGet: (key) => ipcRenderer.invoke('secure:get', key),
   secureSet: (key, val) => ipcRenderer.invoke('secure:set', key, val),
+  getSyncIdentity: () => ipcRenderer.invoke('sync:getIdentity'),
   verifyWindowsHello: (prompt) => ipcRenderer.invoke('auth:windowsHello', prompt),
   listenVoiceOnce: (locale) => ipcRenderer.invoke('speech:listenOnce', locale),
   notify: (title, body) => ipcRenderer.invoke('desktop:notify', title, body),
@@ -22,11 +23,29 @@ contextBridge.exposeInMainWorld('myspaceDesktop', {
   googleOAuthStart: (clientId) => ipcRenderer.invoke('oauth:googleStart', clientId),
   getLanSyncInfo: () => ipcRenderer.invoke('syncServer:info'),
   startPairingSession: (sessionJson) => ipcRenderer.invoke('syncServer:setPairing', sessionJson),
+  setPeerTrust: (payload) => ipcRenderer.invoke('syncServer:setPeerTrust', payload),
   onIncomingSyncOps: (cb) => {
     const handler = (_e, ops) => cb(ops);
     ipcRenderer.on('syncServer:incomingOps', handler);
     return () => ipcRenderer.removeListener('syncServer:incomingOps', handler);
   },
+  onApplyIncomingRpc: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on('syncServer:applyIncomingRpc', handler);
+    return () => ipcRenderer.removeListener('syncServer:applyIncomingRpc', handler);
+  },
+  onFetchOutgoingRpc: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on('syncServer:fetchOutgoingRpc', handler);
+    return () => ipcRenderer.removeListener('syncServer:fetchOutgoingRpc', handler);
+  },
+  replySyncRpc: (payload) => ipcRenderer.send('syncServer:rpcReply', payload),
+  onPrepareQuitFlush: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on('app:beforeQuitFlush', handler);
+    return () => ipcRenderer.removeListener('app:beforeQuitFlush', handler);
+  },
+  ackQuitFlush: () => ipcRenderer.send('app:quitFlushAck'),
   onPairingCompleted: (cb) => {
     const handler = (_e, peerCard) => cb(peerCard);
     ipcRenderer.on('syncServer:paired', handler);

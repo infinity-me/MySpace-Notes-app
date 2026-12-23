@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   createNavigationContainerRef,
@@ -470,6 +470,15 @@ function handleNotificationDataNavigation(data: Record<string, unknown> | undefi
 export function AppNavigator() {
   const { tokens } = useTheme();
   const lastNotificationResponse = Notifications.useLastNotificationResponse();
+  const pendingPairUrlRef = useRef<string | null>(null);
+
+  const flushPendingPairLink = useCallback(() => {
+    const url = pendingPairUrlRef.current;
+    if (url && navigationRef.isReady()) {
+      pendingPairUrlRef.current = null;
+      navigationRef.navigate('SyncCentre', { pairUri: url });
+    }
+  }, []);
 
   useEffect(() => {
     if (lastNotificationResponse?.notification?.request?.content?.data) {
@@ -490,14 +499,14 @@ export function AppNavigator() {
 
   useEffect(() => {
     const routePairLink = (url: string | null | undefined) => {
-      if (url && url.startsWith('myspace://pair') && navigationRef.isReady()) {
-        navigationRef.navigate('SyncCentre');
-      }
+      if (!url || !url.startsWith('myspace://pair')) return;
+      pendingPairUrlRef.current = url;
+      flushPendingPairLink();
     };
     Linking.getInitialURL().then(routePairLink).catch(() => {});
     const sub = Linking.addEventListener('url', ({ url }) => routePairLink(url));
     return () => sub.remove();
-  }, []);
+  }, [flushPendingPairLink]);
 
   const navTheme = tokens.isDark
     ? {
@@ -524,7 +533,7 @@ export function AppNavigator() {
       };
 
   return (
-    <NavigationContainer ref={navigationRef} theme={navTheme} linking={LINKING}>
+    <NavigationContainer ref={navigationRef} theme={navTheme} linking={LINKING} onReady={flushPendingPairLink}>
       <Stack.Navigator
         screenOptions={{
           headerShown: false,

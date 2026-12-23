@@ -1,6 +1,6 @@
 {
   "name": "myspace-desktop",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "MySpace Desktop Edition — Offline-first Personal Notes, Links, Audio, Calendar & Credentials Vault",
   "main": "electron/main.cjs",
   "scripts": {

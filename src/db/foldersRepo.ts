@@ -231,6 +231,36 @@ export async function updateFolder(
   }
   vals.push(id);
   await db.runAsync(`UPDATE folders SET ${sets.join(', ')} WHERE id = ?`, ...vals);
+  const updated = await db.getFirstAsync<{
+    id: string;
+    name: string;
+    parent_id: string | null;
+    color_hex: string;
+    icon: string;
+    is_private: number;
+    is_archived: number;
+    is_hidden: number;
+    is_favourite: number;
+    sort_order: number;
+    created_at: number;
+    updated_at: number;
+  }>('SELECT * FROM folders WHERE id = ?', id);
+  if (updated) {
+    enqueueLocalSyncOp('folder', id, 'upsert', {
+      id: updated.id,
+      name: updated.name,
+      parentId: updated.parent_id,
+      colorHex: updated.color_hex,
+      icon: updated.icon,
+      isPrivate: Boolean(updated.is_private),
+      isArchived: Boolean(updated.is_archived),
+      isHidden: Boolean(updated.is_hidden),
+      isFavourite: Boolean(updated.is_favourite),
+      sortOrder: updated.sort_order,
+      createdAt: updated.created_at,
+      updatedAt: updated.updated_at,
+    });
+  }
 }
 
 export async function reorderFolders(orderedIds: string[]): Promise<void> {
@@ -246,6 +276,38 @@ export async function reorderFolders(orderedIds: string[]): Promise<void> {
       );
     }
   });
+  for (let i = 0; i < orderedIds.length; i++) {
+    const f = await db.getFirstAsync<{
+      id: string;
+      name: string;
+      parent_id: string | null;
+      color_hex: string;
+      icon: string;
+      is_private: number;
+      is_archived: number;
+      is_hidden: number;
+      is_favourite: number;
+      sort_order: number;
+      created_at: number;
+      updated_at: number;
+    }>('SELECT * FROM folders WHERE id = ?', orderedIds[i]);
+    if (f) {
+      enqueueLocalSyncOp('folder', f.id, 'upsert', {
+        id: f.id,
+        name: f.name,
+        parentId: f.parent_id,
+        colorHex: f.color_hex,
+        icon: f.icon,
+        isPrivate: Boolean(f.is_private),
+        isArchived: Boolean(f.is_archived),
+        isHidden: Boolean(f.is_hidden),
+        isFavourite: Boolean(f.is_favourite),
+        sortOrder: f.sort_order,
+        createdAt: f.created_at,
+        updatedAt: f.updated_at,
+      });
+    }
+  }
 }
 
 export async function deleteFolder(id: string, targetFolderId: string | null = null): Promise<void> {

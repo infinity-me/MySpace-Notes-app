@@ -14,7 +14,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
-import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import { RouteProp, useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
+import { RootStackParamList } from '../types/navigation';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -61,10 +62,8 @@ import {
 } from '../sync/wifiSync';
 import {
   computeSasVerifyCode,
-  createPairingQrSession,
   decodePairingQrUri,
   DeviceIdentitySecrets,
-  encodePairingQrUri,
   unwrapAccountSyncKeyWithPassphrase,
   wrapAccountSyncKeyWithPassphrase,
 } from '../sync/deviceIdentity';
@@ -118,6 +117,7 @@ export function SyncCentreScreen() {
   const { settings, tokens, updateSettings } = useTheme();
   const { bumpAll } = useAppData();
   const nav = useNavigation();
+  const route = useRoute<RouteProp<RootStackParamList, 'SyncCentre'>>();
 
   const [driveEmail, setDriveEmail] = useState<string | null>(
     settings.googleDriveConnectedEmail ?? null,
@@ -162,7 +162,10 @@ export function SyncCentreScreen() {
     const [sess, nat, pending, idSec, paired] = await Promise.all([
       getStoredGoogleSession().catch(() => null),
       fetchNativeSyncStatus().catch(() => null),
-      getMobilePendingSyncCount().catch(() => 0),
+      getMobilePendingSyncCount(
+        settings.syncTransportMode ?? 'disabled',
+        Boolean(settings.syncVaultOptIn),
+      ).catch(() => 0),
       getOrCreateMobileDeviceIdentity().catch(() => null),
       listPairedDevices().catch(() => []),
     ]);
@@ -176,7 +179,7 @@ export function SyncCentreScreen() {
     setPendingCount(pending);
     if (idSec) setDeviceIdentity(idSec);
     setPairedDevices(paired);
-  }, []);
+  }, [settings.syncTransportMode, settings.syncVaultOptIn]);
 
   useEffect(() => {
     load();
@@ -188,7 +191,7 @@ export function SyncCentreScreen() {
     }, [load]),
   );
 
-  // Accept incoming myspace://pair?... links directly from system QR scanner
+  // Accept incoming myspace://pair?... links from navigation param or OS intent
   useEffect(() => {
     const inspectPairUrl = (url: string | null | undefined) => {
       if (url && url.startsWith('myspace://pair')) {
@@ -198,10 +201,13 @@ export function SyncCentreScreen() {
         setPairModalOpen(true);
       }
     };
+    if (route.params?.pairUri) {
+      inspectPairUrl(route.params.pairUri);
+    }
     Linking.getInitialURL().then(inspectPairUrl).catch(() => {});
     const sub = Linking.addEventListener('url', ({ url }) => inspectPairUrl(url));
     return () => sub.remove();
-  }, []);
+  }, [route.params?.pairUri]);
 
   const decodedPreview = useMemo(() => {
     if (!pairInputUri.trim() || !deviceIdentity) return null;
@@ -220,11 +226,6 @@ export function SyncCentreScreen() {
       verifyCode: code,
     };
   }, [pairInputUri, deviceIdentity]);
-
-  const selfQrUri = useMemo(() => {
-    if (!deviceIdentity) return '';
-    return encodePairingQrUri(createPairingQrSession(deviceIdentity, '0.0.0.0', 48929));
-  }, [deviceIdentity]);
 
   const transportMode = settings.syncTransportMode ?? 'disabled';
   const freq = settings.syncFrequency ?? 'manual';
@@ -278,36 +279,53 @@ export function SyncCentreScreen() {
   const runManualSync = async () => {
     setSyncStatus('syncing');
     setErrorText(null);
-    setBusyMsg('Syncing encrypted changes across trusted devices...');
+    setBusyMsg('Checking trusted devices and encrypted delta queue...');
     try {
       await recordCloudSyncState({ status: 'syncing' });
-      const res = await runHybridSyncCycle(transportMode);
+      const res = await runHybridSyncCycle(transportMode, {
+        includeVault: Boolean(settings.syncVaultOptIn),
+      });
       if (res.pulledOps > 0) {
         bumpAll();
       }
-      if ((transportMode === 'drive' || transportMode === 'hybrid') && res.transportUsed !== 'wifi' && driveEmail) {
+      if (res.ok && (transportMode === 'drive' || transportMode === 'hybrid') && res.transportUsed === 'drive' && driveEmail) {
         await triggerNativeOneTimeSync().catch(() => {});
       }
       const now = Date.now();
-      setLastSuccessAt(now);
       setLastAttemptAt(now);
-      setSyncStatus('succeeded');
-      setBusyMsg(res.message);
-      setPendingCount(await getMobilePendingSyncCount().catch(() => 0));
+      setPendingCount(
+        await getMobilePendingSyncCount(transportMode, Boolean(settings.syncVaultOptIn)).catch(() => 0),
+      );
       setPairedDevices(await listPairedDevices().catch(() => pairedDevices));
-      await updateSettings({
-        lastSyncedAt: now,
-        cloudSyncLastStatus: 'succeeded',
-        cloudSyncLastError: null,
-      });
-      await recordCloudSyncState({ status: 'succeeded', lastSuccessAt: now });
+
+      if (res.ok) {
+        setLastSuccessAt(now);
+        setSyncStatus('succeeded');
+        setErrorText(null);
+        setBusyMsg(res.message);
+        await updateSettings({
+          lastSyncedAt: now,
+          cloudSyncLastStatus: 'succeeded',
+          cloudSyncLastError: null,
+        });
+        await recordCloudSyncState({ status: 'succeeded', lastSuccessAt: now });
+      } else {
+        setSyncStatus('failed');
+        setErrorText(res.message);
+        setBusyMsg('');
+        await updateSettings({
+          cloudSyncLastStatus: 'failed',
+          cloudSyncLastError: res.message,
+        });
+        await recordCloudSyncState({ status: 'failed', errorMessage: res.message });
+      }
     } catch {
       const msg =
         'Sync could not complete right now. All your notes remain safely stored on this device.';
       setLastAttemptAt(Date.now());
       setSyncStatus('failed');
       setErrorText(msg);
-      setBusyMsg(msg);
+      setBusyMsg('');
       await recordCloudSyncState({ status: 'failed', errorMessage: msg });
     }
   };
@@ -348,20 +366,29 @@ export function SyncCentreScreen() {
       const matchedLan = discoveredPeers.find((d) => d.deviceId === peer.deviceId);
       const res = await syncWithPairedWifiPeer(
         matchedLan ? { ...peer, host: matchedLan.host, port: matchedLan.port } : peer,
+        {
+          includeVault: Boolean(settings.syncVaultOptIn),
+          discoveredHosts: matchedLan?.hosts,
+        },
       );
       if (!res.ok) {
         setSyncStatus('failed');
-        setBusyMsg(
-          `Could not reach ${peer.name} on this Wi-Fi network. Make sure MySpace Desktop is open.`,
-        );
+        const msg =
+          res.error ||
+          `Could not reach ${peer.name} on this Wi-Fi network. Make sure MySpace Desktop is open.`;
+        setErrorText(msg);
+        setBusyMsg('');
         return;
       }
       if (res.pulledOps > 0) bumpAll();
       const now = Date.now();
       setSyncStatus('succeeded');
+      setErrorText(null);
       setLastSuccessAt(now);
       setLastAttemptAt(now);
-      setPendingCount(await getMobilePendingSyncCount().catch(() => 0));
+      setPendingCount(
+        await getMobilePendingSyncCount(transportMode, Boolean(settings.syncVaultOptIn)).catch(() => 0),
+      );
       setPairedDevices(await listPairedDevices().catch(() => []));
       setBusyMsg(
         `Wi-Fi sync with ${peer.name} finished (${res.pushedOps} sent, ${res.pulledOps} received).`,
@@ -873,16 +900,30 @@ export function SyncCentreScreen() {
                     fontSize: 12,
                   }}
                 >
-                  This Device Card
+                  This Phone Info
                 </Text>
               </Pressable>
             </View>
 
             {showMyQr ? (
-              <View style={{ alignItems: 'center', gap: 10, paddingVertical: 8 }}>
-                {selfQrUri ? <QrSvg value={selfQrUri} size={188} /> : null}
-                <Text style={{ color: tokens.textMuted, fontSize: 12, textAlign: 'center' }}>
-                  Device: {deviceIdentity?.deviceName}. Pair from desktop by displaying the QR code on desktop and scanning or pasting it on your phone.
+              <View style={{ gap: 10, paddingVertical: 8 }}>
+                <View style={[styles.verifyCard, { backgroundColor: tokens.surfaceInset }]}>
+                  <Smartphone size={18} color={tokens.accent} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 13 }}>
+                      {deviceIdentity?.deviceName || 'This Android Device'}
+                    </Text>
+                    <Text style={{ color: tokens.textMuted, fontSize: 11.5, marginTop: 2 }}>
+                      ID: {deviceIdentity?.deviceId || 'Generating...'}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={{ color: tokens.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+                  MySpace Desktop hosts the local encrypted Wi-Fi server so your phone initiates pairing safely without exposing open ports on mobile battery.
+                </Text>
+                <Text style={{ color: tokens.textMuted, fontSize: 12, lineHeight: 18 }}>
+                  1. Open MySpace Desktop → Sync &amp; Devices → Show Pairing QR.{"\n"}
+                  2. Scan that QR code using your phone Camera app (it opens directly here), or copy the link into the "Enter Pairing Code" tab.
                 </Text>
               </View>
             ) : (

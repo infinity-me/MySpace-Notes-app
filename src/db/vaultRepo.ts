@@ -2,6 +2,7 @@ import { getDatabase } from './database';
 import { VaultCategory, VaultEntry, VaultEntryPayload } from '../types/models';
 import { createId } from '../utils/id';
 import { decryptStringAESGCM, encryptStringAESGCM } from '../security/crypto';
+import { enqueueLocalSyncOp } from '../sync/mobileSyncStore';
 
 interface VaultRow {
   id: string;
@@ -108,12 +109,25 @@ export async function saveVaultEntry(
     entry.createdAt,
     entry.updatedAt,
   );
+  // Plaintext secrets are NEVER placed into sync_ops on SQLite; only encryptedPayload reference
+  enqueueLocalSyncOp('vault_entry', entry.id, 'upsert', {
+    id: entry.id,
+    title: entry.title.trim(),
+    category: entry.category,
+    iconName: entry.iconName,
+    colorHex: entry.colorHex,
+    isFavourite: Boolean(entry.isFavourite),
+    encryptedPayload,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+  });
   return entry;
 }
 
 export async function deleteVaultEntry(id: string): Promise<void> {
   const db = await getDatabase();
   await db.runAsync('DELETE FROM vault_entries WHERE id = ?', id);
+  enqueueLocalSyncOp('vault_entry', id, 'delete', { id });
 }
 
 export async function countVaultEntries(): Promise<number> {

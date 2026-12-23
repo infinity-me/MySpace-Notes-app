@@ -1,7 +1,9 @@
 import initSqlJs, { Database } from 'sql.js';
 import {
   applyIncomingSyncBatch,
+  ApplySyncOptions,
   listOpsSince,
+  listOpsSincePaged,
   recordSyncOperation,
   SqlDbAdapter,
   SyncEntityType,
@@ -12,6 +14,12 @@ import {
   createDeviceIdentitySecrets,
   DeviceIdentitySecrets,
 } from '@shared/sync/deviceIdentity';
+import {
+  decryptVaultJson,
+  encryptVaultJson,
+  getOrCreateDesktopMasterKey,
+} from './desktopCrypto';
+import type { PortableVaultPayload } from '@shared/sync/vaultSyncBridge';
 
 declare global {
   interface Window {
@@ -23,6 +31,7 @@ declare global {
       saveAudioFile: (fileName: string, bytes: number[]) => Promise<string>;
       secureGet: (key: string) => Promise<string | null>;
       secureSet: (key: string, val: string | null) => Promise<boolean>;
+      getSyncIdentity?: () => Promise<DeviceIdentitySecrets>;
       verifyWindowsHello: (prompt: string) => Promise<string>;
       listenVoiceOnce?: (locale?: string) => Promise<{ ok: boolean; text?: string; error?: string; culture?: string }>;
       notify: (title: string, body: string) => Promise<boolean>;
@@ -36,12 +45,32 @@ declare global {
         expiresAt: number;
         email: string;
       }>;
-      getLanSyncInfo: () => Promise<{ host: string; port: number; trustedPeers: unknown[] }>;
+      getLanSyncInfo: () => Promise<{ host: string; hosts?: string[]; port: number; trustedPeers: unknown[] }>;
       startPairingSession: (session: unknown) => Promise<boolean>;
+      setPeerTrust?: (payload: {
+        deviceId: string;
+        trusted: boolean;
+        revokedAt?: number | null;
+        peerCard?: Record<string, unknown>;
+      }) => Promise<boolean>;
       onIncomingSyncOps: (cb: (data: { peerDeviceId: string; ops: SyncOperation[] }) => void) => () => void;
+      onApplyIncomingRpc?: (cb: (data: { reqId: string; peerDeviceId: string; ops: SyncOperation[] }) => void) => () => void;
+      onFetchOutgoingRpc?: (cb: (data: { reqId: string; peerDeviceId: string; sinceHlc: string; limit?: number }) => void) => () => void;
+      replySyncRpc?: (payload: { reqId: string; ok: boolean; data?: unknown; error?: string }) => void;
+      onPrepareQuitFlush?: (cb: () => void) => () => void;
+      ackQuitFlush?: () => void;
       onPairingCompleted: (cb: (peerCard: unknown) => void) => () => void;
       registerSyncResponseOps: (data: Record<string, unknown>) => void;
-      discoverLanPeers: () => Promise<Array<{ deviceId: string; deviceName: string; platform: string; host: string; port: number }>>;
+      discoverLanPeers: () => Promise<Array<{ deviceId: string; deviceName: string; platform: string; host: string; hosts?: string[]; port: number }>>;
+      pairWithLanPeer?: (params: { uriOrHost: string; port?: number }) => Promise<{ ok: boolean; desktopCard?: unknown; error?: string }>;
+      exchangeSyncWithPeer?: (params: {
+        host: string;
+        hosts?: string[];
+        port: number;
+        sinceHlc: string;
+        ops: SyncOperation[];
+        peerX25519PubB64: string;
+      }) => Promise<{ ok: boolean; ops?: SyncOperation[]; hasMore?: boolean; error?: string; host?: string }>;
       exportFileDialog: (defaultName: string, bytes: number[]) => Promise<string | null>;
       openExternalUrl: (url: string) => Promise<void>;
     };
@@ -364,6 +393,18 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 `;
 
+function ensureSchemaColumn(db: Database, table: string, column: string, definition: string): void {
+  try {
+    const info = db.exec(`PRAGMA table_info(${table})`);
+    const cols = (info[0]?.values ?? []).map((row) => String(row[1]));
+    if (!cols.includes(column)) {
+      db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  } catch {
+    // Ignore non-fatal schema check error
+  }
+}
+
 export async function getDesktopDatabase(): Promise<Database> {
   if (sqlDb) return sqlDb;
   if (!initPromise) {
@@ -376,6 +417,15 @@ export async function getDesktopDatabase(): Promise<Database> {
         ? new SQL.Database(new Uint8Array(existingBytes))
         : new SQL.Database();
       db.run(SCHEMA_SQL);
+      ensureSchemaColumn(db, 'notes', 'gratitude_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureSchemaColumn(db, 'notes', 'goal_text', "TEXT NOT NULL DEFAULT ''");
+      ensureSchemaColumn(db, 'notes', 'habit_notes', "TEXT NOT NULL DEFAULT ''");
+      ensureSchemaColumn(db, 'notes', 'prompt_used', "TEXT NOT NULL DEFAULT ''");
+      ensureSchemaColumn(db, 'notes', 'checklist_done', 'INTEGER NOT NULL DEFAULT 0');
+      ensureSchemaColumn(db, 'notes', 'checklist_total', 'INTEGER NOT NULL DEFAULT 0');
+      ensureSchemaColumn(db, 'notes', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+      ensureSchemaColumn(db, 'notes', 'last_accessed_at', 'INTEGER NOT NULL DEFAULT 0');
+      ensureSchemaColumn(db, 'saved_links', 'cached_thumb_uri', 'TEXT');
       sqlDb = db;
       await persistDesktopDb();
       return db;
@@ -432,6 +482,15 @@ export async function getDesktopSqlAdapter(): Promise<SqlDbAdapter> {
 
 export async function getOrCreateDesktopIdentity(): Promise<DeviceIdentitySecrets> {
   if (cachedIdentity) return cachedIdentity;
+  if (window.myspaceDesktop?.getSyncIdentity) {
+    try {
+      const mainId = await window.myspaceDesktop.getSyncIdentity();
+      if (mainId?.deviceId && mainId?.x25519SecretB64) {
+        cachedIdentity = mainId;
+        return mainId;
+      }
+    } catch {}
+  }
   const stored = await window.myspaceDesktop?.secureGet('desktop_identity_v2');
   if (stored) {
     try {
@@ -445,24 +504,121 @@ export async function getOrCreateDesktopIdentity(): Promise<DeviceIdentitySecret
   return fresh;
 }
 
+export async function prepareDesktopOutgoingOps(
+  ops: SyncOperation[],
+  includeVault: boolean,
+): Promise<SyncOperation[]> {
+  if (!includeVault) {
+    return ops.filter((o) => o.entityType !== 'vault_entry');
+  }
+  let masterKey: Uint8Array | null = null;
+  try {
+    masterKey = await getOrCreateDesktopMasterKey();
+  } catch {
+    masterKey = null;
+  }
+  const out: SyncOperation[] = [];
+  for (const op of ops) {
+    if (op.entityType !== 'vault_entry' || op.opType === 'delete' || op.payload.portableVault) {
+      out.push(op);
+      continue;
+    }
+    const enc = typeof op.payload.encryptedPayload === 'string' ? op.payload.encryptedPayload : '';
+    if (!enc || !masterKey) continue;
+    try {
+      const fields = JSON.parse(decryptVaultJson(enc, masterKey));
+      out.push({
+        ...op,
+        payload: {
+          ...op.payload,
+          encryptedPayload: undefined,
+          portableVault: {
+            title: String(op.payload.title ?? 'Credential'),
+            category: (op.payload.category as PortableVaultPayload['category']) || 'websites',
+            folderName: String(op.payload.folderName ?? 'General'),
+            iconName: 'key-round',
+            colorHex: '#6D68B5',
+            isFavourite: Boolean(op.payload.isFavourite),
+            createdAt: Number(op.payload.createdAt ?? op.createdAt),
+            updatedAt: Number(op.payload.updatedAt ?? op.createdAt),
+            fields,
+          } satisfies PortableVaultPayload,
+        },
+      });
+    } catch {}
+  }
+  return out;
+}
+
+export function buildDesktopVaultApplyOptions(includeVault: boolean): ApplySyncOptions {
+  if (!includeVault) return { allowVaultSync: false };
+  return {
+    allowVaultSync: true,
+    onVaultEntryOp: async (op) => {
+      const db = await getDesktopDatabase();
+      if (op.opType === 'delete') {
+        db.run('DELETE FROM vault_items WHERE id = ?', [op.entityId]);
+        return;
+      }
+      const pv = op.payload.portableVault as PortableVaultPayload | undefined;
+      if (!pv?.fields) return;
+      const masterKey = await getOrCreateDesktopMasterKey();
+      const enc = encryptVaultJson(JSON.stringify(pv.fields), masterKey);
+      const folderName =
+        pv.folderName?.trim() ||
+        pv.fields.appName?.trim() ||
+        pv.fields.url?.replace(/^https?:\/\/(www\.)?/, '').split('/')[0] ||
+        'General';
+      db.run(
+        `INSERT OR REPLACE INTO vault_items (
+          id, title, category, encrypted_payload, folder_name, is_favourite, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          op.entityId,
+          pv.title || 'Credential',
+          pv.category || 'websites',
+          enc,
+          folderName,
+          pv.isFavourite ? 1 : 0,
+          pv.createdAt || op.createdAt,
+          pv.updatedAt || op.createdAt,
+        ],
+      );
+    },
+  };
+}
+
+let desktopSyncTail: Promise<void> = Promise.resolve();
+
 export async function recordDesktopMutation(
   entityType: SyncEntityType,
   entityId: string,
   opType: SyncOpType,
   payload: Record<string, unknown>,
 ): Promise<void> {
+  desktopSyncTail = desktopSyncTail.then(async () => {
+    const [adapter, identity] = await Promise.all([
+      getDesktopSqlAdapter(),
+      getOrCreateDesktopIdentity(),
+    ]);
+    await recordSyncOperation(adapter, {
+      entityType,
+      entityId,
+      opType,
+      deviceId: identity.deviceId,
+      payload,
+    });
+    await persistDesktopDb();
+    await pushDesktopBridgeMetadata();
+  });
+  await desktopSyncTail;
+}
+
+export async function pushDesktopBridgeMetadata(): Promise<void> {
   const [adapter, identity] = await Promise.all([
     getDesktopSqlAdapter(),
     getOrCreateDesktopIdentity(),
   ]);
-  await recordSyncOperation(adapter, {
-    entityType,
-    entityId,
-    opType,
-    deviceId: identity.deviceId,
-    payload,
-  });
-  await persistDesktopDb();
   const ops = await listOpsSince(adapter, null, 200);
   window.myspaceDesktop?.registerSyncResponseOps({
     deviceId: identity.deviceId,
@@ -475,12 +631,31 @@ export async function recordDesktopMutation(
   });
 }
 
-export async function mergeIncomingDesktopSyncOps(ops: SyncOperation[]): Promise<number> {
+export async function queryDesktopOutgoingSince(
+  sinceHlc: string | null,
+  limit = 350,
+  includeVault = false,
+): Promise<{ ops: SyncOperation[]; hasMore: boolean }> {
+  const adapter = await getDesktopSqlAdapter();
+  const { ops, hasMore } = await listOpsSincePaged(adapter, sinceHlc || null, limit);
+  const prepared = await prepareDesktopOutgoingOps(ops, includeVault);
+  return { ops: prepared, hasMore };
+}
+
+export async function mergeIncomingDesktopSyncOps(
+  ops: SyncOperation[],
+  includeVault = false,
+): Promise<number> {
   const [adapter, identity] = await Promise.all([
     getDesktopSqlAdapter(),
     getOrCreateDesktopIdentity(),
   ]);
-  const res = await applyIncomingSyncBatch(adapter, ops, identity.deviceId);
+  const res = await applyIncomingSyncBatch(
+    adapter,
+    ops,
+    identity.deviceId,
+    buildDesktopVaultApplyOptions(includeVault),
+  );
   await persistDesktopDb();
   return res.appliedCount;
 }

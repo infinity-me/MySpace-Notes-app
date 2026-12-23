@@ -7,12 +7,14 @@ const {
   ipcMain,
   Notification,
   safeStorage,
+  screen,
   shell,
   dialog,
   nativeImage,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const http = require('node:http');
 const { pathToFileURL } = require('node:url');
 const crypto = require('node:crypto');
@@ -24,6 +26,7 @@ let quickWindow = null;
 let tray = null;
 let isQuitting = false;
 let lanServer = null;
+let syncCryptoMod = null;
 
 function userDir(sub = '') {
   const base = app.getPath('userData');
@@ -35,6 +38,8 @@ function userDir(sub = '') {
 const DB_PATH = () => path.join(userDir(), 'myspace_v2.sqlite');
 const SECURE_STORE_PATH = () => path.join(userDir(), 'secure_keys.json');
 const TRUSTED_PEERS_PATH = () => path.join(userDir(), 'trusted_peers.json');
+const WINDOW_STATE_PATH = () => path.join(userDir(), 'window_state.json');
+const PENDING_INCOMING_PATH = () => path.join(userDir(), 'pending_incoming_ops.json');
 
 function loadJsonFile(p, fallback) {
   try {
@@ -78,16 +83,92 @@ function writeSecureItem(key, value) {
   saveJsonAtomic(SECURE_STORE_PATH(), map);
 }
 
-// Keep latest outgoing ops snapshot & paired device keys accessible inside Main process
 let cachedSyncBridgeData = {
   deviceId: '',
-  deviceName: 'MySpace Desktop',
+  deviceName: `MySpace (${os.hostname()})`,
   edPub: '',
   edSec: '',
   xPub: '',
   xSec: '',
   opsJson: '[]',
 };
+
+async function loadSyncCryptoLibs() {
+  if (syncCryptoMod) return syncCryptoMod;
+  const { ed25519, x25519 } = await import('@noble/curves/ed25519.js');
+  const { gcm } = await import('@noble/ciphers/aes.js');
+  const { sha256 } = await import('@noble/hashes/sha2.js');
+  syncCryptoMod = { ed25519, x25519, gcm, sha256 };
+  return syncCryptoMod;
+}
+
+async function ensureDesktopIdentityInMain() {
+  if (cachedSyncBridgeData.deviceId && cachedSyncBridgeData.xSec) {
+    return JSON.parse(readSecureItem('desktop_identity_v2') || '{}');
+  }
+  const storedRaw = readSecureItem('desktop_identity_v2');
+  if (storedRaw) {
+    try {
+      const parsed = JSON.parse(storedRaw);
+      if (parsed?.deviceId && parsed?.x25519SecretB64 && parsed?.ed25519SecretB64) {
+        cachedSyncBridgeData = {
+          ...cachedSyncBridgeData,
+          deviceId: parsed.deviceId,
+          deviceName: parsed.deviceName || cachedSyncBridgeData.deviceName,
+          edPub: parsed.ed25519PublicB64,
+          edSec: parsed.ed25519SecretB64,
+          xPub: parsed.x25519PublicB64,
+          xSec: parsed.x25519SecretB64,
+        };
+        return parsed;
+      }
+    } catch {}
+  }
+
+  const { ed25519, x25519 } = await loadSyncCryptoLibs();
+  const edSec = crypto.randomBytes(32);
+  const edPub = ed25519.getPublicKey(edSec);
+  const xSec = crypto.randomBytes(32);
+  const xPub = x25519.getPublicKey(xSec);
+  const identity = {
+    deviceId: `dev_win_${crypto.randomBytes(6).toString('hex')}`,
+    deviceName: `MySpace Desktop (${os.hostname()})`,
+    platform: process.platform,
+    ed25519PublicB64: Buffer.from(edPub).toString('base64'),
+    ed25519SecretB64: Buffer.from(edSec).toString('base64'),
+    x25519PublicB64: Buffer.from(xPub).toString('base64'),
+    x25519SecretB64: Buffer.from(xSec).toString('base64'),
+    createdAt: Date.now(),
+  };
+  writeSecureItem('desktop_identity_v2', JSON.stringify(identity));
+  cachedSyncBridgeData = {
+    ...cachedSyncBridgeData,
+    deviceId: identity.deviceId,
+    deviceName: identity.deviceName,
+    edPub: identity.ed25519PublicB64,
+    edSec: identity.ed25519SecretB64,
+    xPub: identity.x25519PublicB64,
+    xSec: identity.x25519SecretB64,
+  };
+  return identity;
+}
+
+const pendingRpcCalls = new Map();
+function callRendererSyncRpc(channel, payload, timeoutMs = 4500) {
+  return new Promise((resolve, reject) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      reject(new Error('Renderer unavailable'));
+      return;
+    }
+    const reqId = `rpc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const timer = setTimeout(() => {
+      pendingRpcCalls.delete(reqId);
+      reject(new Error('Renderer sync RPC timeout'));
+    }, timeoutMs);
+    pendingRpcCalls.set(reqId, { resolve, reject, timer });
+    mainWindow.webContents.send(channel, { ...payload, reqId });
+  });
+}
 
 function resolveAppIconPath() {
   for (const rel of ['../assets/icon.png', '../../assets/icon.png']) {
@@ -97,10 +178,45 @@ function resolveAppIconPath() {
   return undefined;
 }
 
+function resolveSafeWindowBounds() {
+  const saved = loadJsonFile(WINDOW_STATE_PATH(), null);
+  const primaryArea = screen.getPrimaryDisplay().workArea;
+  const defW = Math.min(1320, Math.max(960, primaryArea.width - 80));
+  const defH = Math.min(840, Math.max(620, primaryArea.height - 60));
+  if (!saved || typeof saved.width !== 'number' || typeof saved.height !== 'number') {
+    return { width: defW, height: defH, isMaximized: false };
+  }
+  const w = Math.max(780, Math.min(saved.width, 3840));
+  const h = Math.max(560, Math.min(saved.height, 2160));
+  let x = typeof saved.x === 'number' ? saved.x : undefined;
+  let y = typeof saved.y === 'number' ? saved.y : undefined;
+  if (typeof x === 'number' && typeof y === 'number') {
+    const visible = screen.getAllDisplays().some((d) => {
+      const wa = d.workArea;
+      return x + 120 > wa.x && x < wa.x + wa.width - 40 && y + 80 > wa.y && y < wa.y + wa.height - 40;
+    });
+    if (!visible) {
+      x = undefined;
+      y = undefined;
+    }
+  }
+  return { x, y, width: w, height: h, isMaximized: Boolean(saved.isMaximized) };
+}
+
+function saveCurrentWindowBounds() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const isMaximized = mainWindow.isMaximized();
+  const bounds = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+  saveJsonAtomic(WINDOW_STATE_PATH(), { ...bounds, isMaximized });
+}
+
 function createMainWindow() {
+  const b = resolveSafeWindowBounds();
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    x: b.x,
+    y: b.y,
+    width: b.width,
+    height: b.height,
     minWidth: 780,
     minHeight: 560,
     title: 'MySpace',
@@ -113,6 +229,10 @@ function createMainWindow() {
     },
   });
 
+  if (b.isMaximized) {
+    mainWindow.maximize();
+  }
+
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
@@ -120,7 +240,13 @@ function createMainWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
+  mainWindow.on('resized', saveCurrentWindowBounds);
+  mainWindow.on('moved', saveCurrentWindowBounds);
+  mainWindow.on('maximize', saveCurrentWindowBounds);
+  mainWindow.on('unmaximize', saveCurrentWindowBounds);
+
   mainWindow.on('close', (e) => {
+    saveCurrentWindowBounds();
     if (!isQuitting && tray) {
       e.preventDefault();
       mainWindow.hide();
@@ -135,11 +261,14 @@ function openQuickCaptureWindow() {
     return;
   }
   quickWindow = new BrowserWindow({
-    width: 460,
-    height: 330,
-    resizable: false,
+    width: 480,
+    height: 360,
+    resizable: true,
+    minWidth: 380,
+    minHeight: 280,
     alwaysOnTop: true,
     title: 'MySpace · Quick Capture',
+    icon: resolveAppIconPath(),
     backgroundColor: '#FAF6EE',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -201,13 +330,15 @@ function createAppTray() {
 }
 
 async function setupLanServer() {
-  const { ed25519, x25519 } = await import('@noble/curves/ed25519.js');
-  const { gcm } = await import('@noble/ciphers/aes.js');
-  const { sha256 } = await import('@noble/hashes/sha2.js');
+  const { ed25519, x25519, gcm, sha256 } = await loadSyncCryptoLibs();
+  await ensureDesktopIdentityInMain();
 
   function deriveAesKey(myXSecB64, peerXPubB64, contextStr) {
     const sec = Buffer.from(myXSecB64, 'base64');
     const pub = Buffer.from(peerXPubB64, 'base64');
+    if (sec.length !== 32 || pub.length !== 32) {
+      throw new Error('Missing peer or local X25519 key');
+    }
     const shared = x25519.getSharedSecret(sec, pub);
     const ctx = Buffer.from(`myspace-p2p-v2|${contextStr}`, 'utf8');
     return sha256(Buffer.concat([Buffer.from(shared), ctx]));
@@ -234,6 +365,7 @@ async function setupLanServer() {
     },
     onPairComplete: async (peerCard, session) => {
       try {
+        await ensureDesktopIdentityInMain();
         const sigOk = ed25519.verify(
           Buffer.from(peerCard.signatureB64, 'base64'),
           Buffer.from(session.challenge, 'utf8'),
@@ -260,34 +392,68 @@ async function setupLanServer() {
     },
     onReceiveEncryptedBatch: async (peerDeviceId, body) => {
       try {
+        await ensureDesktopIdentityInMain();
         const peers = loadJsonFile(TRUSTED_PEERS_PATH(), {});
         const peer = peers[peerDeviceId];
         if (!peer || !peer.trusted || peer.revokedAt) return { ok: false, error: 'Unauthorized' };
         const aesKey = deriveAesKey(cachedSyncBridgeData.xSec, peer.x25519PublicB64, String(body.nonce || 'sync'));
         const decoded = decryptEnvelope(body.envelope, aesKey);
-        mainWindow?.webContents.send('syncServer:incomingOps', { peerDeviceId, ops: decoded.ops || [] });
-        return { ok: true, applied: (decoded.ops || []).length };
+        const ops = Array.isArray(decoded.ops) ? decoded.ops : [];
+
+        // Commit via awaitable RPC to renderer SQLite BEFORE replying HTTP 200
+        try {
+          const rpcRes = await callRendererSyncRpc('syncServer:applyIncomingRpc', { peerDeviceId, ops }, 8000);
+          return { ok: true, applied: Number(rpcRes?.applied ?? ops.length) };
+        } catch {
+          // If renderer window is unmounted/busy, persist atomically to durable queue and drain cleanly when loaded
+          if (ops.length > 0) {
+            const queue = loadJsonFile(PENDING_INCOMING_PATH(), []);
+            queue.push({ peerDeviceId, ops, receivedAt: Date.now() });
+            saveJsonAtomic(PENDING_INCOMING_PATH(), queue);
+          }
+          return { ok: true, applied: ops.length, queued: true };
+        }
       } catch {
         return { ok: false, error: 'Decryption failed' };
       }
     },
-    getOutgoingEncryptedBatch: async (peerDeviceId) => {
+    getOutgoingEncryptedBatch: async (peerDeviceId, sinceHlc) => {
+      await ensureDesktopIdentityInMain();
       const peers = loadJsonFile(TRUSTED_PEERS_PATH(), {});
       const peer = peers[peerDeviceId];
-      if (!peer) return null;
+      if (!peer || !peer.trusted || peer.revokedAt) return null;
+
+      let ops = [];
+      let hasMore = false;
+      try {
+        const rpcRes = await callRendererSyncRpc('syncServer:fetchOutgoingRpc', {
+          peerDeviceId,
+          sinceHlc: String(sinceHlc || ''),
+          limit: 350,
+        }, 5000);
+        ops = Array.isArray(rpcRes?.ops) ? rpcRes.ops : [];
+        hasMore = Boolean(rpcRes?.hasMore);
+      } catch {
+        const cached = JSON.parse(cachedSyncBridgeData.opsJson || '[]');
+        ops = sinceHlc ? cached.filter((o) => String(o.hlc) > String(sinceHlc)) : cached;
+      }
+
       const nonce = crypto.randomBytes(12).toString('hex');
       const aesKey = deriveAesKey(cachedSyncBridgeData.xSec, peer.x25519PublicB64, nonce);
-      const ops = JSON.parse(cachedSyncBridgeData.opsJson || '[]');
       return {
         deviceId: cachedSyncBridgeData.deviceId,
         nonce,
-        envelope: encryptEnvelope({ ops }, aesKey),
+        hasMore,
+        envelope: encryptEnvelope({ ops, hasMore }, aesKey),
       };
     },
   });
 
   await lanServer.start();
+  lanServer.startBeacons(cachedSyncBridgeData);
 }
+
+let quitFlushResolve = null;
 
 function registerIpcHandlers() {
   ipcMain.handle('db:read', async () => {
@@ -322,6 +488,21 @@ function registerIpcHandlers() {
   ipcMain.handle('secure:set', (_e, key, val) => {
     writeSecureItem(key, val);
     return true;
+  });
+
+  ipcMain.handle('sync:getIdentity', async () => {
+    const identity = await ensureDesktopIdentityInMain();
+    // Drain any incoming ops captured while renderer was unavailable
+    const queued = loadJsonFile(PENDING_INCOMING_PATH(), []);
+    if (Array.isArray(queued) && queued.length > 0) {
+      saveJsonAtomic(PENDING_INCOMING_PATH(), []);
+      setTimeout(() => {
+        for (const batch of queued) {
+          mainWindow?.webContents.send('syncServer:incomingOps', batch);
+        }
+      }, 600);
+    }
+    return identity;
   });
 
   ipcMain.handle('auth:windowsHello', (_e, promptText) => {
@@ -441,7 +622,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('syncServer:info', () => ({
-    ...(lanServer?.getInfo() ?? { host: '127.0.0.1', port: 0 }),
+    ...(lanServer?.getInfo() ?? { host: '127.0.0.1', hosts: ['127.0.0.1'], port: 0 }),
     trustedPeers: Object.values(loadJsonFile(TRUSTED_PEERS_PATH(), {})),
   }));
 
@@ -450,7 +631,153 @@ function registerIpcHandlers() {
     return true;
   });
 
+  ipcMain.handle('syncServer:setPeerTrust', (_e, { deviceId, trusted, revokedAt, peerCard }) => {
+    const peers = loadJsonFile(TRUSTED_PEERS_PATH(), {});
+    const existing = peers[deviceId] || peerCard || { deviceId };
+    peers[deviceId] = {
+      ...existing,
+      trusted: Boolean(trusted),
+      revokedAt: trusted ? null : (revokedAt ?? Date.now()),
+    };
+    saveJsonAtomic(TRUSTED_PEERS_PATH(), peers);
+    return true;
+  });
+
   ipcMain.handle('syncServer:discoverPeers', () => lanServer?.getDiscoveredPeers() ?? []);
+
+  ipcMain.handle('syncServer:exchangeOps', async (_e, params) => {
+    try {
+      const { x25519, gcm, sha256 } = await loadSyncCryptoLibs();
+      await ensureDesktopIdentityInMain();
+      const { host, hosts, port, sinceHlc, ops, peerX25519PubB64 } = params || {};
+      const candidates = Array.from(new Set([host, ...(Array.isArray(hosts) ? hosts : [])].filter(Boolean)));
+      if (!port || !peerX25519PubB64 || candidates.length === 0) {
+        return { ok: false, error: 'Missing peer host, port, or encryption key.' };
+      }
+
+      const nonce = crypto.randomBytes(12).toString('hex');
+      const shared = x25519.getSharedSecret(
+        Buffer.from(cachedSyncBridgeData.xSec, 'base64'),
+        Buffer.from(peerX25519PubB64, 'base64'),
+      );
+      const aesKey = sha256(Buffer.concat([Buffer.from(shared), Buffer.from(`myspace-p2p-v2|${nonce}`, 'utf8')]));
+      const iv = crypto.randomBytes(12);
+      const sealed = gcm(aesKey, iv).encrypt(Buffer.from(JSON.stringify({ ops: ops || [] }), 'utf8'));
+      const envelope = `ms2.${iv.toString('base64')}.${Buffer.from(sealed).toString('base64')}`;
+
+      for (const h of candidates) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 7000);
+          const res = await fetch(`http://${h}:${port}/myspace/sync/exchange`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              deviceId: cachedSyncBridgeData.deviceId,
+              nonce,
+              sinceHlc: sinceHlc || '',
+              envelope,
+            }),
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (!res.ok) continue;
+          const body = await res.json();
+          let pulled = [];
+          let hasMore = false;
+          if (body.outgoing?.envelope && body.outgoing?.nonce) {
+            const respShared = x25519.getSharedSecret(
+              Buffer.from(cachedSyncBridgeData.xSec, 'base64'),
+              Buffer.from(peerX25519PubB64, 'base64'),
+            );
+            const respKey = sha256(Buffer.concat([Buffer.from(respShared), Buffer.from(`myspace-p2p-v2|${body.outgoing.nonce}`, 'utf8')]));
+            const parts = String(body.outgoing.envelope).split('.');
+            const plain = gcm(respKey, Buffer.from(parts[1], 'base64')).decrypt(Buffer.from(parts[2], 'base64'));
+            const decoded = JSON.parse(Buffer.from(plain).toString('utf8'));
+            pulled = Array.isArray(decoded.ops) ? decoded.ops : [];
+            hasMore = Boolean(decoded.hasMore || body.outgoing.hasMore);
+          }
+          return { ok: true, ops: pulled, hasMore, host: h };
+        } catch {}
+      }
+      return { ok: false, error: 'Peer not reachable on local Wi-Fi right now.' };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Exchange failed' };
+    }
+  });
+
+  ipcMain.handle('syncServer:pairPeer', async (_e, params) => {
+    try {
+      const { ed25519 } = await loadSyncCryptoLibs();
+      await ensureDesktopIdentityInMain();
+      const rawUri = String(params?.uriOrHost || '').trim();
+      if (!rawUri.startsWith('myspace://pair')) {
+        return { ok: false, error: 'Scan or paste a valid myspace://pair QR link.' };
+      }
+      const qIdx = rawUri.indexOf('?');
+      const sp = new URLSearchParams(qIdx >= 0 ? rawUri.slice(qIdx + 1) : '');
+      const host = sp.get('host') || '';
+      const port = Number(sp.get('port') || '0');
+      const challenge = sp.get('challenge') || '';
+      const edPub = sp.get('edPub') || '';
+      const xPub = sp.get('xPub') || '';
+      const deviceId = sp.get('deviceId') || '';
+      const deviceName = sp.get('deviceName') || 'Mobile Device';
+      if (!host || !port || !challenge || !edPub || !xPub || !deviceId) {
+        return { ok: false, error: 'Pairing code details are incomplete.' };
+      }
+      const sigB64 = Buffer.from(
+        ed25519.sign(Buffer.from(challenge, 'utf8'), Buffer.from(cachedSyncBridgeData.edSec, 'base64')),
+      ).toString('base64');
+      const res = await fetch(`http://${host}:${port}/myspace/pair/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: cachedSyncBridgeData.deviceId,
+          deviceName: cachedSyncBridgeData.deviceName,
+          platform: process.platform,
+          edPub: cachedSyncBridgeData.edPub,
+          xPub: cachedSyncBridgeData.xPub,
+          challenge,
+          signatureB64: sigB64,
+        }),
+      });
+      if (!res.ok) return { ok: false, error: 'Peer rejected pairing.' };
+      const peers = loadJsonFile(TRUSTED_PEERS_PATH(), {});
+      peers[deviceId] = {
+        deviceId,
+        deviceName,
+        platform: sp.get('platform') || 'mobile',
+        ed25519PublicB64: edPub,
+        x25519PublicB64: xPub,
+        host,
+        port,
+        trusted: true,
+        revokedAt: null,
+        pairedAt: Date.now(),
+      };
+      saveJsonAtomic(TRUSTED_PEERS_PATH(), peers);
+      return { ok: true, desktopCard: peers[deviceId] };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Pairing request failed.' };
+    }
+  });
+
+  ipcMain.on('syncServer:rpcReply', (_e, { reqId, ok, data, error }) => {
+    const entry = pendingRpcCalls.get(reqId);
+    if (!entry) return;
+    pendingRpcCalls.delete(reqId);
+    clearTimeout(entry.timer);
+    if (ok) entry.resolve(data);
+    else entry.reject(new Error(error || 'Sync RPC error'));
+  });
+
+  ipcMain.on('app:quitFlushAck', () => {
+    if (quitFlushResolve) {
+      quitFlushResolve();
+      quitFlushResolve = null;
+    }
+  });
 
   ipcMain.on('syncServer:cacheOps', (_e, data) => {
     cachedSyncBridgeData = { ...cachedSyncBridgeData, ...data };
@@ -547,21 +874,38 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     registerIpcHandlers();
-    createMainWindow();
-    createAppTray();
     try {
+      await ensureDesktopIdentityInMain();
       await setupLanServer();
     } catch (err) {
       console.error('[MySpace] LAN sync init warning:', err && err.message ? err.message : err);
     }
+    createMainWindow();
+    createAppTray();
     try {
       globalShortcut.register('CommandOrControl+Alt+N', () => openQuickCaptureWindow());
     } catch {}
   });
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (e) => {
     isQuitting = true;
+    saveCurrentWindowBounds();
     globalShortcut.unregisterAll();
+    if (mainWindow && !mainWindow.isDestroyed() && !quitFlushResolve) {
+      e.preventDefault();
+      Promise.race([
+        new Promise((resolve) => {
+          quitFlushResolve = resolve;
+          mainWindow.webContents.send('app:beforeQuitFlush');
+        }),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]).finally(() => {
+        quitFlushResolve = null;
+        lanServer?.stop();
+        app.exit(0);
+      });
+      return;
+    }
     lanServer?.stop();
   });
 }

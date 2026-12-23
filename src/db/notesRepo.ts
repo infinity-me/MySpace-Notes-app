@@ -1097,6 +1097,54 @@ export async function bulkUpdateNotes(
     ...params,
     ...noteIds,
   );
+  const updatedRows = await db.getAllAsync<{
+    id: string;
+    kind: string;
+    title: string;
+    excerpt: string;
+    document_json: string;
+    plain_text: string;
+    word_count: number;
+    folder_id: string | null;
+    category_id: string | null;
+    color_hex: string | null;
+    is_pinned: number;
+    is_favourite: number;
+    is_archived: number;
+    is_hidden: number;
+    is_locked: number;
+    is_deleted: number;
+    priority: string | null;
+    sort_order: number | null;
+    appearance_json: string;
+    updated_at: number;
+  }>(`SELECT id, kind, title, excerpt, document_json, plain_text, word_count, folder_id, category_id, color_hex, is_pinned, is_favourite, is_archived, is_hidden, is_locked, is_deleted, priority, sort_order, appearance_json, updated_at FROM notes WHERE id IN (${placeholders})`, ...noteIds);
+
+  const opType = patch.isDeleted === false ? 'restore' : 'upsert';
+  for (const row of updatedRows) {
+    const locked = Boolean(row.is_locked);
+    enqueueLocalSyncOp('note', row.id, opType, {
+      kind: row.kind,
+      title: locked ? 'Locked Note' : row.title,
+      excerpt: locked ? '' : row.excerpt,
+      documentJson: locked ? '' : row.document_json,
+      plainText: locked ? '' : row.plain_text,
+      wordCount: locked ? 0 : row.word_count,
+      folderId: row.folder_id,
+      categoryId: row.category_id,
+      colorHex: row.color_hex,
+      isPinned: Boolean(row.is_pinned),
+      isFavourite: Boolean(row.is_favourite),
+      isArchived: Boolean(row.is_archived),
+      isHidden: Boolean(row.is_hidden),
+      isLocked: locked,
+      isDeleted: Boolean(row.is_deleted),
+      priority: row.priority ?? 'medium',
+      sortOrder: row.sort_order ?? 0,
+      appearanceJson: row.appearance_json,
+      updatedAt: row.updated_at,
+    });
+  }
   for (const id of noteIds) {
     await refreshNoteFtsIndex(id);
   }
@@ -1245,15 +1293,23 @@ export async function recordNoteAccess(noteId: string): Promise<void> {
 export async function updateNotesManualOrder(orderedIds: string[]): Promise<void> {
   if (orderedIds.length === 0) return;
   const db = await getDatabase();
+  const now = Date.now();
   await db.withTransactionAsync(async () => {
     for (let i = 0; i < orderedIds.length; i++) {
       await db.runAsync(
-        'UPDATE notes SET sort_order = ? WHERE id = ?',
+        'UPDATE notes SET sort_order = ?, updated_at = ? WHERE id = ?',
         i,
+        now,
         orderedIds[i],
       );
     }
   });
+  for (let i = 0; i < orderedIds.length; i++) {
+    enqueueLocalSyncOp('note', orderedIds[i], 'upsert', {
+      sortOrder: i,
+      updatedAt: now,
+    });
+  }
 }
 
 export async function updateNotePriority(
@@ -1261,12 +1317,17 @@ export async function updateNotePriority(
   priority: 'low' | 'medium' | 'high' | 'urgent',
 ): Promise<void> {
   const db = await getDatabase();
+  const now = Date.now();
   await db.runAsync(
     'UPDATE notes SET priority = ?, updated_at = ?, revision = COALESCE(revision, 1) + 1 WHERE id = ?',
     priority,
-    Date.now(),
+    now,
     noteId,
   );
+  enqueueLocalSyncOp('note', noteId, 'upsert', {
+    priority,
+    updatedAt: now,
+  });
 }
 
 export async function saveNoteRevision(params: {

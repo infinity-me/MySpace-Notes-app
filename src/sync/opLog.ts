@@ -149,6 +149,16 @@ export async function listOpsSince(
   sinceHlc: string | null,
   limit: number = 500,
 ): Promise<SyncOperation[]> {
+  const { ops } = await listOpsSincePaged(db, sinceHlc, limit);
+  return ops;
+}
+
+export async function listOpsSincePaged(
+  db: SqlDbAdapter,
+  sinceHlc: string | null,
+  limit: number = 400,
+): Promise<{ ops: SyncOperation[]; hasMore: boolean }> {
+  const fetchLimit = Math.max(1, limit) + 1;
   const rows = sinceHlc
     ? await db.getAllAsync<{
         op_id: string;
@@ -164,7 +174,7 @@ export async function listOpsSince(
       }>(
         'SELECT * FROM sync_ops WHERE hlc > ? ORDER BY hlc ASC LIMIT ?',
         sinceHlc,
-        limit,
+        fetchLimit,
       )
     : await db.getAllAsync<{
         op_id: string;
@@ -177,9 +187,11 @@ export async function listOpsSince(
         payload_json: string;
         schema_version: number;
         created_at: number;
-      }>('SELECT * FROM sync_ops ORDER BY hlc ASC LIMIT ?', limit);
+      }>('SELECT * FROM sync_ops ORDER BY hlc ASC LIMIT ?', fetchLimit);
 
-  return rows.map((r) => {
+  const hasMore = rows.length > limit;
+  const slice = hasMore ? rows.slice(0, limit) : rows;
+  const ops = slice.map((r) => {
     let payload: Record<string, unknown> = {};
     try {
       payload = JSON.parse(r.payload_json || '{}');
@@ -199,6 +211,7 @@ export async function listOpsSince(
       createdAt: r.created_at,
     };
   });
+  return { ops, hasMore };
 }
 
 export async function getPeerCursor(db: SqlDbAdapter, peerKey: string): Promise<string | null> {
@@ -230,6 +243,60 @@ export async function countPendingSyncOps(db: SqlDbAdapter): Promise<number> {
   return row?.cnt ?? 0;
 }
 
+export async function countPendingOpsForMode(
+  db: SqlDbAdapter,
+  mode: 'disabled' | 'wifi' | 'drive' | 'hybrid',
+  pairedPeerIds: string[] = [],
+  includeVault = false,
+  localDeviceId?: string,
+): Promise<number> {
+  if (mode === 'disabled') return 0;
+  if (mode === 'drive' || mode === 'hybrid') {
+    const row = await db.getFirstAsync<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt FROM sync_ops WHERE synced_drive = 0 AND (? = 1 OR entity_type != 'vault_entry')`,
+      includeVault ? 1 : 0,
+    );
+    return row?.cnt ?? 0;
+  }
+  // Wi-Fi only mode: measure unsent locally-generated operations against oldest trusted peer outbound cursor
+  if (pairedPeerIds.length === 0) {
+    const row = await db.getFirstAsync<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt FROM sync_ops WHERE synced_drive = 0 AND (? = 1 OR entity_type != 'vault_entry')`,
+      includeVault ? 1 : 0,
+    );
+    return row?.cnt ?? 0;
+  }
+  let earliestCursor: string | null = null;
+  let hasUncursedPeer = false;
+  for (const id of pairedPeerIds) {
+    const cur = await getPeerCursor(db, `wifi_out_${id}`);
+    if (!cur) {
+      hasUncursedPeer = true;
+      break;
+    }
+    if (earliestCursor === null || cur < earliestCursor) {
+      earliestCursor = cur;
+    }
+  }
+  const deviceFilter = localDeviceId ? ' AND device_id = ?' : '';
+  if (hasUncursedPeer || !earliestCursor) {
+    const params: unknown[] = [includeVault ? 1 : 0];
+    if (localDeviceId) params.push(localDeviceId);
+    const row = await db.getFirstAsync<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt FROM sync_ops WHERE (? = 1 OR entity_type != 'vault_entry')${deviceFilter}`,
+      ...params,
+    );
+    return row?.cnt ?? 0;
+  }
+  const params: unknown[] = [earliestCursor, includeVault ? 1 : 0];
+  if (localDeviceId) params.push(localDeviceId);
+  const row = await db.getFirstAsync<{ cnt: number }>(
+    `SELECT COUNT(*) as cnt FROM sync_ops WHERE hlc > ? AND (? = 1 OR entity_type != 'vault_entry')${deviceFilter}`,
+    ...params,
+  );
+  return row?.cnt ?? 0;
+}
+
 export async function markOpsSyncedToDrive(db: SqlDbAdapter, opIds: string[]): Promise<void> {
   if (opIds.length === 0) return;
   await db.withTransactionAsync(async () => {
@@ -239,11 +306,17 @@ export async function markOpsSyncedToDrive(db: SqlDbAdapter, opIds: string[]): P
   });
 }
 
+export interface ApplySyncOptions {
+  allowVaultSync?: boolean;
+  onVaultEntryOp?: (op: SyncOperation) => Promise<void>;
+}
+
 async function applySingleOperationToLocalTables(
   db: SqlDbAdapter,
   op: SyncOperation,
   localHlc: string,
-): Promise<{ conflictCreated: boolean }> {
+  options?: ApplySyncOptions,
+): Promise<{ conflictCreated: boolean; deferred?: boolean }> {
   const entKey = `${op.entityType}:${op.entityId}`;
   const tomb = await db.getFirstAsync<{ hlc: string }>(
     'SELECT hlc FROM sync_tombstones WHERE entity_key = ?',
@@ -289,11 +362,28 @@ async function applySingleOperationToLocalTables(
       await db.runAsync('UPDATE saved_links SET is_deleted = 1, updated_at = ? WHERE id = ?', Date.now(), op.entityId);
     } else if (op.entityType === 'audio_note') {
       await db.runAsync('UPDATE audio_notes SET is_deleted = 1, updated_at = ? WHERE id = ?', Date.now(), op.entityId);
+    } else if (op.entityType === 'vault_entry') {
+      if (options?.allowVaultSync && options.onVaultEntryOp) {
+        await options.onVaultEntryOp(op);
+      } else {
+        return { conflictCreated: false, deferred: !options?.allowVaultSync };
+      }
     }
     return { conflictCreated: false };
   }
 
   // Upsert or Restore
+  if (op.entityType === 'vault_entry') {
+    if (!options?.allowVaultSync || !options.onVaultEntryOp) {
+      return { conflictCreated: false, deferred: true };
+    }
+    if (op.opType === 'restore') {
+      await db.runAsync('DELETE FROM sync_tombstones WHERE entity_key = ?', entKey);
+    }
+    await options.onVaultEntryOp(op);
+    return { conflictCreated: false };
+  }
+
   if (op.opType === 'restore') {
     await db.runAsync('DELETE FROM sync_tombstones WHERE entity_key = ?', entKey);
   }
@@ -714,6 +804,7 @@ export async function applyIncomingSyncBatch(
   db: SqlDbAdapter,
   ops: SyncOperation[],
   localDeviceId: string,
+  options?: ApplySyncOptions,
 ): Promise<{
   appliedCount: number;
   skippedDuplicates: number;
@@ -737,7 +828,10 @@ export async function applyIncomingSyncBatch(
         continue;
       }
 
-      const res = await applySingleOperationToLocalTables(db, op, currentHead ?? '');
+      const res = await applySingleOperationToLocalTables(db, op, currentHead ?? '', options);
+      if (res.deferred) {
+        continue;
+      }
       if (res.conflictCreated) conflictCount++;
 
       await db.runAsync(

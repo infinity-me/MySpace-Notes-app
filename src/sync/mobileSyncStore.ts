@@ -85,6 +85,16 @@ export async function setImportedAccountSyncKey(key32: Uint8Array): Promise<void
   await secureSet(ACCOUNT_SYNC_KEY, bytesToB64(key32));
 }
 
+export function getWifiInCursorKey(peerDeviceId: string): string {
+  return `wifi_in_${peerDeviceId}`;
+}
+
+export function getWifiOutCursorKey(peerDeviceId: string): string {
+  return `wifi_out_${peerDeviceId}`;
+}
+
+let syncEnqueueTail: Promise<void> = Promise.resolve();
+
 export function enqueueLocalSyncOp(
   entityType: SyncEntityType,
   entityId: string,
@@ -92,20 +102,26 @@ export function enqueueLocalSyncOp(
   payload: Record<string, unknown>,
   revision = 1,
 ): void {
-  (async () => {
-    const [db, identity] = await Promise.all([
-      getMobileSqlAdapter(),
-      getOrCreateMobileDeviceIdentity(),
-    ]);
-    await recordSyncOperation(db, {
-      entityType,
-      entityId,
-      opType,
-      deviceId: identity.deviceId,
-      payload,
-      revision,
+  syncEnqueueTail = syncEnqueueTail
+    .then(async () => {
+      const [db, identity] = await Promise.all([
+        getMobileSqlAdapter(),
+        getOrCreateMobileDeviceIdentity(),
+      ]);
+      await recordSyncOperation(db, {
+        entityType,
+        entityId,
+        opType,
+        deviceId: identity.deviceId,
+        payload,
+        revision,
+      });
+    })
+    .catch(() => {
+      // Non-fatal so ordinary local offline saves never wait or fail on op-log errors
     });
-  })().catch(() => {
-    // Non-fatal so ordinary local offline saves never wait or fail on op-log errors
-  });
+}
+
+export async function flushPendingSyncQueue(): Promise<void> {
+  await syncEnqueueTail;
 }

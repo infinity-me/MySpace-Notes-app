@@ -1,5 +1,16 @@
-import React, { useEffect, useState } from 'react';
-import { KeyRound, Lock, Plus, ShieldCheck, Copy, Eye, EyeOff } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Copy,
+  Edit3,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Plus,
+  Search,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import {
   authenticateWithWindowsHello,
   getOrCreateDesktopMasterKey,
@@ -8,6 +19,7 @@ import {
   verifyDesktopPin,
 } from './desktopCrypto';
 import {
+  deleteDesktopVaultCredential,
   DesktopVaultMeta,
   listDesktopVaultEntries,
   saveDesktopVaultCredential,
@@ -21,7 +33,9 @@ export function VaultPanel() {
   const [authError, setAuthError] = useState('');
 
   const [entries, setEntries] = useState<Array<DesktopVaultMeta & { payload: VaultEntryPayload }>>([]);
+  const [search, setSearch] = useState('');
   const [showAdd, setShowAdd] = useState(false);
+  const [editingId, setEditingId] = useState<string | undefined>(undefined);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [title, setTitle] = useState('');
@@ -30,6 +44,7 @@ export function VaultPanel() {
   const [showMore, setShowMore] = useState(false);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmDelId, setConfirmDelId] = useState<string | null>(null);
 
   useEffect(() => {
     hasDesktopPin().then(setPinConfigured).catch(() => setPinConfigured(false));
@@ -40,6 +55,18 @@ export function VaultPanel() {
       listDesktopVaultEntries(unlockedKey).then(setEntries).catch(() => {});
     }
   }, [unlockedKey]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter(
+      (e) =>
+        e.title.toLowerCase().includes(q) ||
+        e.folderName.toLowerCase().includes(q) ||
+        (e.payload.username || '').toLowerCase().includes(q) ||
+        (e.payload.url || '').toLowerCase().includes(q),
+    );
+  }, [entries, search]);
 
   const handlePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,10 +105,22 @@ export function VaultPanel() {
     }
   };
 
+  const resetForm = () => {
+    setEditingId(undefined);
+    setUsername('');
+    setPassword('');
+    setTitle('');
+    setUrl('');
+    setNotes('');
+    setShowMore(false);
+    setShowAdd(false);
+  };
+
   const handleSaveCred = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!unlockedKey || (!username.trim() && !password.trim())) return;
     await saveDesktopVaultCredential({
+      id: editingId,
       title: title.trim() || undefined,
       payload: {
         username: username.trim(),
@@ -94,19 +133,14 @@ export function VaultPanel() {
       },
       masterKey: unlockedKey,
     });
-    setUsername('');
-    setPassword('');
-    setTitle('');
-    setUrl('');
-    setNotes('');
-    setShowAdd(false);
+    resetForm();
     setEntries(await listDesktopVaultEntries(unlockedKey));
   };
 
   if (!unlockedKey) {
     return (
       <div className="scroll-y" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <form onSubmit={handlePinSubmit} className="card" style={{ width: 380, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <form onSubmit={handlePinSubmit} className="card" style={{ width: 'min(390px, 100%)', display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Lock size={20} color="var(--accent)" />
             <div>
@@ -148,25 +182,38 @@ export function VaultPanel() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <KeyRound size={18} color="var(--accent)" />
           <strong style={{ fontSize: 15 }}>Credentials Vault</strong>
           <span className="badge">{entries.length} saved</span>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn primary" onClick={() => setShowAdd((v) => !v)}>
-            <Plus size={14} /> Add Credential
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, width: 200 }}>
+            <Search size={13} color="var(--text-muted)" />
+            <input className="input" placeholder="Search vault..." value={search} onChange={(e) => setSearch(e.target.value)} />
+          </div>
+          <button
+            className="btn primary"
+            onClick={() => {
+              if (showAdd) resetForm();
+              else {
+                setEditingId(undefined);
+                setShowAdd(true);
+              }
+            }}
+          >
+            <Plus size={14} /> {showAdd ? 'Close' : 'Add Credential'}
           </button>
           <button className="btn" onClick={() => setUnlockedKey(null)}>
-            <Lock size={14} /> Lock Vault
+            <Lock size={14} /> Lock
           </button>
         </div>
       </div>
 
       <div className="scroll-y" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {showAdd && (
-          <form onSubmit={handleSaveCred} className="card" style={{ maxWidth: 520, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <strong style={{ fontSize: 14 }}>Quick Save Credential</strong>
+          <form onSubmit={handleSaveCred} className="card" style={{ maxWidth: 540, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <strong style={{ fontSize: 14 }}>{editingId ? 'Edit Credential' : 'Quick Save Credential'}</strong>
             <input
               className="input"
               placeholder="Username or Email *"
@@ -190,7 +237,7 @@ export function VaultPanel() {
             >
               {showMore ? 'Hide details' : 'More details (Title, Website, Notes)'}
             </button>
-            {showMore && (
+            {(showMore || editingId) && (
               <>
                 <input
                   className="input"
@@ -213,18 +260,23 @@ export function VaultPanel() {
                 />
               </>
             )}
-            <button type="submit" className="btn primary" style={{ alignSelf: 'flex-start' }}>
-              Save Credential
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="submit" className="btn primary">
+                Save Credential
+              </button>
+              <button type="button" className="btn" onClick={resetForm}>
+                Cancel
+              </button>
+            </div>
           </form>
         )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 10 }}>
-          {entries.map((item) => {
+          {filtered.map((item) => {
             const shown = Boolean(revealedIds[item.id]);
             return (
               <div key={item.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                   <strong style={{ fontSize: 14 }}>{item.title}</strong>
                   <span className="badge">{item.folderName}</span>
                 </div>
@@ -235,12 +287,13 @@ export function VaultPanel() {
                   <div style={{ fontSize: 11.5, color: 'var(--accent)' }}>{item.payload.url}</div>
                 )}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
-                  <code style={{ flex: 1, fontSize: 12, padding: '4px 8px', borderRadius: 6, background: 'var(--surface-inset)' }}>
+                  <code style={{ flex: 1, fontSize: 12, padding: '4px 8px', borderRadius: 6, background: 'var(--surface-inset)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {shown ? item.payload.password : '••••••••••••'}
                   </code>
                   <button
                     className="btn"
                     style={{ padding: '4px 8px' }}
+                    title={shown ? 'Hide password' : 'Reveal password'}
                     onClick={() => setRevealedIds((p) => ({ ...p, [item.id]: !p[item.id] }))}
                   >
                     {shown ? <EyeOff size={13} /> : <Eye size={13} />}
@@ -249,13 +302,58 @@ export function VaultPanel() {
                     className="btn soft"
                     style={{ padding: '4px 8px' }}
                     onClick={() => {
-                      navigator.clipboard?.writeText(item.payload.password);
+                      const secret = item.payload.password;
+                      navigator.clipboard?.writeText(secret);
                       setCopiedId(item.id);
                       setTimeout(() => setCopiedId(null), 1800);
+                      setTimeout(() => {
+                        navigator.clipboard?.readText().then((cur) => {
+                          if (cur === secret) navigator.clipboard?.writeText('');
+                        }).catch(() => {});
+                      }, 30_000);
                     }}
                   >
                     <Copy size={13} /> {copiedId === item.id ? 'Copied' : 'Copy'}
                   </button>
+                  <button
+                    className="btn"
+                    style={{ padding: '4px 7px' }}
+                    title="Edit credential"
+                    onClick={() => {
+                      setEditingId(item.id);
+                      setTitle(item.title);
+                      setUsername(item.payload.username);
+                      setPassword(item.payload.password);
+                      setUrl(item.payload.url);
+                      setNotes(item.payload.notes);
+                      setShowMore(true);
+                      setShowAdd(true);
+                    }}
+                  >
+                    <Edit3 size={12} />
+                  </button>
+                  {confirmDelId === item.id ? (
+                    <button
+                      className="btn danger-solid"
+                      style={{ padding: '4px 7px', fontSize: 11 }}
+                      onClick={async () => {
+                        await deleteDesktopVaultCredential(item.id);
+                        setConfirmDelId(null);
+                        setEntries(await listDesktopVaultEntries(unlockedKey));
+                      }}
+                    >
+                      Confirm
+                    </button>
+                  ) : (
+                    <button
+                      className="btn danger"
+                      style={{ padding: '4px 7px' }}
+                      title="Delete credential"
+                      onClick={() => setConfirmDelId(item.id)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
                 </div>
               </div>
             );

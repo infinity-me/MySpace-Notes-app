@@ -3,53 +3,123 @@ const dgram = require('node:dgram');
 const os = require('node:os');
 const crypto = require('node:crypto');
 
-/**
- * Built-in encrypted LAN P2P sync HTTP server & UDP local network discovery daemon.
- * Never exposes unauthenticated DB endpoints: all pairing confirms single-use challenge
- * & Ed25519 signature, and sync exchange validates peer device trust + AES-GCM ciphertext.
- */
-function getLocalIpv4() {
-  const ifaces = os.networkInterfaces();
-  for (const name of Object.keys(ifaces)) {
-    for (const iface of ifaces[name] || []) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        return iface.address;
-      }
-    }
-  }
-  return '127.0.0.1';
+const DISCOVERY_PORT = 48929;
+const PREFERRED_LAN_HTTP_PORT = 48930;
+
+const VIRTUAL_NIC_RE = /\b(vEthernet|Hyper-V|WSL|VirtualBox|VMware|Docker|Tailscale|ZeroTier|WireGuard|NordLynx|Proton|Loopback|Bluetooth|TAP|TUN)\b/i;
+
+function ipToLong(ip) {
+  const parts = String(ip).split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return 0;
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
 }
 
-function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgoingEncryptedBatch, verifyPeerAllowed }) {
-  let port = 0;
-  let activePairingSession = null;
-  const discoveredPeers = new Map();
-  let server = null;
-  let udpSocket = null;
-  let beaconTimer = null;
+function longToIp(num) {
+  return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.');
+}
 
-  function readBody(req) {
-    return new Promise((resolve, reject) => {
-      let data = '';
-      req.on('data', (chunk) => {
-        data += chunk;
-        if (data.length > 15 * 1024 * 1024) {
-          req.destroy();
-          reject(new Error('Payload too large'));
-        }
+function computeDirectedBroadcast(address, netmask) {
+  const ip = ipToLong(address);
+  const mask = ipToLong(netmask);
+  if (!ip || !mask) return '255.255.255.255';
+  return longToIp((ip | (~mask >>> 0)) >>> 0);
+}
+
+function listPhysicalLanInterfaces() {
+  const ifaces = os.networkInterfaces();
+  const candidates = [];
+
+  for (const name of Object.keys(ifaces)) {
+    const isVirtualName = VIRTUAL_NIC_RE.test(name);
+    for (const iface of ifaces[name] || []) {
+      if (iface.family !== 'IPv4' || iface.internal) continue;
+      if (!iface.address || iface.address.startsWith('169.254.') || iface.address === '0.0.0.0') continue;
+
+      let score = isVirtualName ? -200 : 50;
+      const lname = name.toLowerCase();
+      if (!isVirtualName) {
+        if (lname.includes('wi-fi') || lname.includes('wifi') || lname.startsWith('wlan')) score += 100;
+        else if (lname.includes('ethernet') || lname.startsWith('eth') || /^en\d/.test(lname)) score += 80;
+      }
+      if (iface.address.startsWith('192.168.')) score += 40;
+      else if (iface.address.startsWith('10.')) score += 25;
+      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(iface.address)) score += 20;
+
+      candidates.push({
+        name,
+        address: iface.address,
+        broadcast: computeDirectedBroadcast(iface.address, iface.netmask),
+        isVirtual: isVirtualName,
+        score,
       });
-      req.on('end', () => resolve(data));
-      req.on('error', reject);
-    });
+    }
   }
 
-  function start() {
-    return new Promise((resolve) => {
+  candidates.sort((a, b) => b.score - a.score);
+  const physical = candidates.filter((c) => !c.isVirtual);
+  return physical.length > 0 ? physical : candidates;
+}
+
+function getLocalIpv4() {
+  const list = listPhysicalLanInterfaces();
+  return list[0]?.address || '127.0.0.1';
+}
+
+function getLocalIpv4List() {
+  return listPhysicalLanInterfaces().map((c) => c.address);
+}
+
+function readBody(req, maxBytes = 12 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function createLanSyncServer(handlers) {
+  const {
+    verifyPeerAllowed,
+    onPairComplete,
+    onReceiveEncryptedBatch,
+    getOutgoingEncryptedBatch,
+  } = handlers;
+
+  let server = null;
+  let udpSocket = null;
+  let port = 0;
+  let activePairingSession = null;
+  let beaconTimer = null;
+  let lastDeviceInfo = null;
+  const discoveredPeers = new Map();
+
+  function start({ preferredPort = PREFERRED_LAN_HTTP_PORT } = {}) {
+    return new Promise((resolve, reject) => {
       server = http.createServer(async (req, res) => {
-        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
         try {
           if (req.method === 'GET' && req.url === '/myspace/ping') {
-            res.end(JSON.stringify({ ok: true, service: 'myspace-sync-v2', host: getLocalIpv4(), port }));
+            res.end(
+              JSON.stringify({
+                ok: true,
+                service: 'myspace-sync-v2',
+                deviceId: lastDeviceInfo?.deviceId || '',
+                deviceName: lastDeviceInfo?.deviceName || 'MySpace Desktop',
+                host: getLocalIpv4(),
+                hosts: getLocalIpv4List(),
+                port,
+              }),
+            );
             return;
           }
 
@@ -74,7 +144,7 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
               x25519PublicB64: String(body.xPub || ''),
               verifyCode: String(body.verifyCode || ''),
               signatureB64: String(body.signatureB64 || ''),
-              host: String(body.host || req.socket.remoteAddress || ''),
+              host: String(body.host || req.socket.remoteAddress || '').replace(/^::ffff:/, ''),
               port: Number(body.port || 0),
             };
             const accepted = await onPairComplete(peerCard, activePairingSession);
@@ -83,7 +153,6 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
               res.end(JSON.stringify({ ok: false, error: accepted.error || 'Rejected' }));
               return;
             }
-            // Single-use pairing session consumed immediately
             activePairingSession = null;
             res.end(JSON.stringify({ ok: true, desktopCard: accepted.desktopCard }));
             return;
@@ -112,17 +181,28 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
 
           res.statusCode = 404;
           res.end(JSON.stringify({ ok: false, error: 'Not found' }));
-        } catch (err) {
+        } catch {
           res.statusCode = 400;
           res.end(JSON.stringify({ ok: false, error: 'Malformed request' }));
         }
       });
 
-      server.listen(0, '0.0.0.0', () => {
+      const onListening = () => {
         port = server.address().port;
         startUdpDiscovery();
-        resolve({ host: getLocalIpv4(), port });
+        resolve({ host: getLocalIpv4(), hosts: getLocalIpv4List(), port });
+      };
+
+      server.once('error', (err) => {
+        if ((err.code === 'EADDRINUSE' || err.code === 'EACCES') && preferredPort !== 0) {
+          server.once('error', reject);
+          server.listen(0, '0.0.0.0', onListening);
+        } else {
+          reject(err);
+        }
       });
+
+      server.listen(preferredPort, '0.0.0.0', onListening);
     });
   }
 
@@ -138,6 +218,7 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
               deviceName: parsed.deviceName,
               platform: parsed.platform,
               host: rinfo.address,
+              hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [rinfo.address],
               port: parsed.port,
               seenAt: Date.now(),
             });
@@ -149,17 +230,18 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
                 deviceName: lastDeviceInfo.deviceName,
                 platform: 'windows',
                 host: getLocalIpv4(),
+                hosts: getLocalIpv4List(),
                 port,
                 nonce: crypto.randomBytes(4).toString('hex'),
               }),
             );
-            udpSocket.send(reply, 0, reply.length, rinfo.port || 48929, rinfo.address);
+            udpSocket.send(reply, 0, reply.length, rinfo.port || DISCOVERY_PORT, rinfo.address);
           }
         } catch {
-          // Ignore unrelated broadcast packets
+          // Ignore malformed broadcast packets
         }
       });
-      udpSocket.bind(48929, () => {
+      udpSocket.bind(DISCOVERY_PORT, () => {
         try {
           udpSocket.setBroadcast(true);
         } catch {}
@@ -169,11 +251,9 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
     }
   }
 
-  let lastDeviceInfo = null;
-
   function announceBeacon(deviceInfo) {
-    if (!udpSocket || !port) return;
     lastDeviceInfo = deviceInfo;
+    if (!udpSocket || !port || !deviceInfo?.deviceId) return;
     const pkt = Buffer.from(
       JSON.stringify({
         service: 'myspace-lan-v2',
@@ -181,16 +261,24 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
         deviceName: deviceInfo.deviceName,
         platform: 'windows',
         host: getLocalIpv4(),
+        hosts: getLocalIpv4List(),
         port,
         nonce: crypto.randomBytes(4).toString('hex'),
       }),
     );
-    try {
-      udpSocket.send(pkt, 0, pkt.length, 48929, '255.255.255.255');
-    } catch {}
+    const targets = new Set(['255.255.255.255']);
+    for (const iface of listPhysicalLanInterfaces()) {
+      if (iface.broadcast) targets.add(iface.broadcast);
+    }
+    for (const target of targets) {
+      try {
+        udpSocket.send(pkt, 0, pkt.length, DISCOVERY_PORT, target);
+      } catch {}
+    }
   }
 
   function startBeacons(deviceInfo) {
+    lastDeviceInfo = deviceInfo;
     if (beaconTimer) clearInterval(beaconTimer);
     announceBeacon(deviceInfo);
     beaconTimer = setInterval(() => announceBeacon(deviceInfo), 5000);
@@ -201,7 +289,7 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
   }
 
   function getInfo() {
-    return { host: getLocalIpv4(), port };
+    return { host: getLocalIpv4(), hosts: getLocalIpv4List(), port };
   }
 
   function getDiscoveredPeers() {
@@ -226,4 +314,4 @@ function createLanSyncServer({ onPairComplete, onReceiveEncryptedBatch, getOutgo
   };
 }
 
-module.exports = { createLanSyncServer, getLocalIpv4 };
+module.exports = { createLanSyncServer, getLocalIpv4, getLocalIpv4List };

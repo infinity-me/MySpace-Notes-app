@@ -1,0 +1,37 @@
+
+{
+  "loadMs": 1904,
+  "memMB": 113.7,
+  "metrics1366": {
+    "innerW": 1353,
+    "innerH": 707,
+    "scrollW": 1353,
+    "clientW": 1353,
+    "overflowX": false,
+    "navButtons": [],
+    "h1": "",
+    "bodyTextLen": 403
+  },
+  "metrics780": {
+    "innerW": 767,
+    "innerH": 499,
+    "scrollW": 767,
+    "clientW": 767,
+    "overflowX": false,
+    "panes": [
+      {
+        "cls": "sidebar",
+        "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 214,
+          "height": 499,
+          "top": 0,
+          "right": 214,
+          "bottom": 499,
+          "left": 0
+        }
+      }
+    ]
+  }
+}

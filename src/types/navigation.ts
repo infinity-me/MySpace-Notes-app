@@ -40,7 +40,9 @@ export type RootStackParamList = {
     audioId?: string;
   } | undefined;
   Studio: undefined;
-  SyncCentre: undefined;
+  SyncCentre: {
+    pairUri?: string;
+  } | undefined;
   SettingsCategory: {
     categoryKey: string;
     title: string;

@@ -181,15 +181,40 @@ export async function fetchRichLinkPreview(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 6000);
   try {
-    const res = await fetch(normalized, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-      },
-    });
-    const finalUrl = normalizeAndValidateUrl(res.url || normalized) ?? normalized;
+    let currentUrl = normalized;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      let hopParsed: URL;
+      try {
+        hopParsed = new URL(currentUrl);
+      } catch {
+        return fallback;
+      }
+      if (!isSafeRemoteFetchHost(hopParsed.hostname)) {
+        return fallback;
+      }
+      res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+        },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) break;
+        const resolved = resolveMaybeRelative(currentUrl, location);
+        const validatedNext = resolved ? normalizeAndValidateUrl(resolved) : null;
+        if (!validatedNext) return fallback;
+        currentUrl = validatedNext;
+        continue;
+      }
+      break;
+    }
+
+    if (!res) return fallback;
+    const finalUrl = normalizeAndValidateUrl(res.url || currentUrl) ?? currentUrl;
     const finalDomain = extractDomainFromUrl(finalUrl);
     if (!res.ok) {
       return { ...fallback, url: finalUrl, domain: finalDomain, title: finalDomain };

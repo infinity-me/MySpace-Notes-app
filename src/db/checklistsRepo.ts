@@ -87,6 +87,87 @@ export async function listChecklists(): Promise<ChecklistList[]> {
   });
 }
 
+export async function getChecklistById(id: string): Promise<ChecklistList | null> {
+  const db = await getDatabase();
+  const l = await db.getFirstAsync<{
+    id: string;
+    title: string;
+    description?: string;
+    category_id: string | null;
+    tags_json?: string;
+    due_date?: string | null;
+    color_hex: string;
+    sort_mode: string;
+    is_pinned: number;
+    is_favourite?: number;
+    is_archived?: number;
+    linked_note_id: string | null;
+    is_sample: number;
+    created_at: number;
+    updated_at: number;
+  }>('SELECT * FROM checklist_lists WHERE id = ?', id);
+  if (!l) return null;
+  const itemRows = await db.getAllAsync<{
+    id: string;
+    list_id: string;
+    section: string;
+    text: string;
+    description: string;
+    completed: number;
+    priority: string;
+    color_hex: string | null;
+    due_date: string | null;
+    reminder_at: number | null;
+    sort_order: number;
+    created_at: number;
+  }>('SELECT * FROM checklist_items WHERE list_id = ? ORDER BY sort_order ASC, created_at ASC', id);
+  let tags: string[] = [];
+  try {
+    const parsed = JSON.parse(l.tags_json || '[]');
+    if (Array.isArray(parsed)) tags = parsed;
+  } catch {
+    tags = [];
+  }
+  return {
+    id: l.id,
+    title: l.title,
+    description: l.description ?? '',
+    categoryId: l.category_id,
+    tags,
+    dueDate: l.due_date ?? null,
+    colorHex: l.color_hex,
+    sortMode: (l.sort_mode as ChecklistList['sortMode']) || 'manual',
+    isPinned: Boolean(l.is_pinned),
+    isFavourite: Boolean(l.is_favourite),
+    isArchived: Boolean(l.is_archived),
+    linkedNoteId: l.linked_note_id,
+    isSample: Boolean(l.is_sample),
+    items: itemRows.map((r) => ({
+      id: r.id,
+      listId: r.list_id,
+      section: r.section || 'General',
+      text: r.text,
+      description: r.description || '',
+      completed: Boolean(r.completed),
+      priority: (r.priority as PriorityLevel) || 'medium',
+      colorHex: r.color_hex,
+      dueDate: r.due_date,
+      reminderAt: r.reminder_at,
+      sortOrder: r.sort_order,
+      createdAt: r.created_at,
+    })),
+    createdAt: l.created_at,
+    updatedAt: l.updated_at,
+  };
+}
+
+async function enqueueChecklistSnapshot(id: string): Promise<void> {
+  const full = await getChecklistById(id);
+  if (full) {
+    enqueueLocalSyncOp('checklist', id, 'upsert', full as unknown as Record<string, unknown>);
+  }
+}
+
 export async function createChecklistList(input: {
   title: string;
   description?: string;
@@ -204,6 +285,7 @@ export async function updateChecklistList(
   }
   vals.push(id);
   await db.runAsync(`UPDATE checklist_lists SET ${sets.join(', ')} WHERE id = ?`, ...vals);
+  await enqueueChecklistSnapshot(id);
 }
 
 export async function deleteChecklistList(id: string): Promise<void> {
@@ -257,6 +339,7 @@ export async function addChecklistItem(input: {
     );
     await db.runAsync('UPDATE checklist_lists SET updated_at = ? WHERE id = ?', now, item.listId);
   });
+  await enqueueChecklistSnapshot(item.listId);
   return item;
 }
 
@@ -270,6 +353,7 @@ export async function toggleChecklistItem(itemId: string, listId: string, comple
     );
     await db.runAsync('UPDATE checklist_lists SET updated_at = ? WHERE id = ?', Date.now(), listId);
   });
+  await enqueueChecklistSnapshot(listId);
 }
 
 export async function updateChecklistItem(
@@ -323,6 +407,7 @@ export async function updateChecklistItem(
     await db.runAsync(`UPDATE checklist_items SET ${sets.join(', ')} WHERE id = ?`, ...vals);
     await db.runAsync('UPDATE checklist_lists SET updated_at = ? WHERE id = ?', Date.now(), listId);
   });
+  await enqueueChecklistSnapshot(listId);
 }
 
 export async function deleteChecklistItem(itemId: string, listId: string): Promise<void> {
@@ -331,6 +416,7 @@ export async function deleteChecklistItem(itemId: string, listId: string): Promi
     await db.runAsync('DELETE FROM checklist_items WHERE id = ?', itemId);
     await db.runAsync('UPDATE checklist_lists SET updated_at = ? WHERE id = ?', Date.now(), listId);
   });
+  await enqueueChecklistSnapshot(listId);
 }
 
 export async function clearCompletedChecklistItems(listId: string): Promise<void> {
@@ -339,6 +425,7 @@ export async function clearCompletedChecklistItems(listId: string): Promise<void
     await db.runAsync('DELETE FROM checklist_items WHERE list_id = ? AND completed = 1', listId);
     await db.runAsync('UPDATE checklist_lists SET updated_at = ? WHERE id = ?', Date.now(), listId);
   });
+  await enqueueChecklistSnapshot(listId);
 }
 
 export async function reorderChecklistItems(listId: string, orderedIds: string[]): Promise<void> {
@@ -354,6 +441,7 @@ export async function reorderChecklistItems(listId: string, orderedIds: string[]
     }
     await db.runAsync('UPDATE checklist_lists SET updated_at = ? WHERE id = ?', Date.now(), listId);
   });
+  await enqueueChecklistSnapshot(listId);
 }
 
 export type ChecklistFilterMode =

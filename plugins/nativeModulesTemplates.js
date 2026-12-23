@@ -1765,56 +1765,205 @@ function generateWifiSyncModuleKt() {
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.net.SocketTimeoutException
 
 /**
- * Discovers MySpace Desktop peers broadcasting "myspace-lan-v2" UDP beacons on port 48929
- * and resolves the local device's Wi-Fi IPv4 address for direct encrypted LAN sync.
+ * Handles private-LAN UDP discovery and RFC1918-guarded local HTTP/1.1 sync exchange
+ * so Android Release builds communicate securely with MySpace Desktop over local Wi-Fi
+ * without permitting cleartext traffic to public internet domains.
  */
 class MySpaceWifiSyncModule(reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
 
   override fun getName(): String = "MySpaceWifiSync"
 
+  private fun isVirtualOrCellInterface(name: String, isVirtual: Boolean): Boolean {
+    if (isVirtual) return true
+    val lower = name.lowercase()
+    return lower.startsWith("tun") ||
+      lower.startsWith("tap") ||
+      lower.startsWith("rmnet") ||
+      lower.startsWith("ccmni") ||
+      lower.startsWith("ppp") ||
+      lower.startsWith("dummy") ||
+      lower.startsWith("veth") ||
+      lower.startsWith("docker")
+  }
+
+  private fun isAllowedPrivateLanAddress(addr: InetAddress): Boolean {
+    if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+    val raw = addr.address
+    if (raw.size == 4) {
+      val b0 = raw[0].toInt() and 0xFF
+      val b1 = raw[1].toInt() and 0xFF
+      // CGNAT 100.64.0.0/10 (Tailscale/private overlay optional support) or RFC1918
+      if (b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)) return true
+      if (b0 == 127) return true
+    }
+    return false
+  }
+
   @ReactMethod
   fun getLocalIpv4Address(promise: Promise) {
     Thread {
       try {
-        var fallback: String? = null
+        var bestHost: String? = null
+        var bestScore = -1
         val interfaces = NetworkInterface.getNetworkInterfaces()
         while (interfaces != null && interfaces.hasMoreElements()) {
           val nif = interfaces.nextElement()
-          if (!nif.isUp || nif.isLoopback) continue
+          if (!nif.isUp || nif.isLoopback || isVirtualOrCellInterface(nif.name, nif.isVirtual)) continue
           val addrs = nif.inetAddresses
           while (addrs.hasMoreElements()) {
             val addr = addrs.nextElement()
-            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+            if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
               val host = addr.hostAddress ?: continue
-              if (nif.name.startsWith("wlan") || host.startsWith("192.168.") || host.startsWith("10.")) {
-                promise.resolve(host)
-                return@Thread
+              var score = 0
+              if (nif.name.lowercase().startsWith("wlan") || nif.name.lowercase().startsWith("ap")) score += 100
+              else if (nif.name.lowercase().startsWith("eth")) score += 70
+              if (host.startsWith("192.168.")) score += 40
+              else if (host.startsWith("10.")) score += 25
+              else if (addr.isSiteLocalAddress) score += 20
+              if (score > bestScore) {
+                bestScore = score
+                bestHost = host
               }
-              if (fallback == null) fallback = host
             }
           }
         }
-        promise.resolve(fallback ?: "127.0.0.1")
+        promise.resolve(bestHost ?: "127.0.0.1")
       } catch (_: Throwable) {
         promise.resolve("127.0.0.1")
       }
     }.start()
+  }
+
+  @ReactMethod
+  fun lanPostJson(host: String, port: Int, path: String, jsonBody: String, timeoutMs: Int, promise: Promise) {
+    Thread {
+      val clampedTimeout = timeoutMs.coerceIn(1500, 20000)
+      val cleanHost = host.trim()
+      if (cleanHost.isEmpty() || port !in 1..65535) {
+        promise.reject("LAN_INVALID_TARGET", "Invalid local sync address or port.")
+        return@Thread
+      }
+      var socket: Socket? = null
+      try {
+        val addr = InetAddress.getByName(cleanHost)
+        if (!isAllowedPrivateLanAddress(addr)) {
+          promise.reject("LAN_POLICY_BLOCK", "Direct Wi-Fi sync only connects to private local-network addresses.")
+          return@Thread
+        }
+
+        val reqBytes = jsonBody.toByteArray(Charsets.UTF_8)
+        val cleanPath = if (path.startsWith("/")) path else "/$path"
+        val header = buildString {
+          append("POST ").append(cleanPath).append(" HTTP/1.1\\r\\n")
+          append("Host: ").append(cleanHost).append(":").append(port).append("\\r\\n")
+          append("Content-Type: application/json; charset=utf-8\\r\\n")
+          append("Content-Length: ").append(reqBytes.size).append("\\r\\n")
+          append("Connection: close\\r\\n\\r\\n")
+        }.toByteArray(Charsets.US_ASCII)
+
+        socket = Socket()
+        socket.connect(InetSocketAddress(addr, port), clampedTimeout)
+        socket.soTimeout = clampedTimeout
+
+        val out = socket.getOutputStream()
+        out.write(header)
+        out.write(reqBytes)
+        out.flush()
+
+        val rawBytes = readAllHttpResponseBytes(socket.getInputStream())
+        val parsed = parseHttpResponse(rawBytes)
+        val result = Arguments.createMap().apply {
+          putInt("status", parsed.first)
+          putBoolean("ok", parsed.first in 200..299)
+          putString("body", parsed.second)
+        }
+        promise.resolve(result)
+      } catch (e: Exception) {
+        promise.reject("LAN_IO_ERR", e.message ?: "Could not reach peer over Wi-Fi.", e)
+      } finally {
+        try { socket?.close() } catch (_: Throwable) {}
+      }
+    }.start()
+  }
+
+  private fun readAllHttpResponseBytes(input: InputStream): ByteArray {
+    val bos = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    while (true) {
+      val n = input.read(buf)
+      if (n <= 0) break
+      bos.write(buf, 0, n)
+    }
+    return bos.toByteArray()
+  }
+
+  private fun parseHttpResponse(raw: ByteArray): Pair<Int, String> {
+    if (raw.isEmpty()) return 0 to ""
+    val text = String(raw, Charsets.ISO_8859_1)
+    var sepIdx = text.indexOf("\\r\\n\\r\\n")
+    var sepLen = 4
+    if (sepIdx < 0) {
+      sepIdx = text.indexOf("\\n\\n")
+      sepLen = 2
+    }
+    if (sepIdx < 0) return 0 to ""
+
+    val headStr = text.substring(0, sepIdx)
+    val firstLine = headStr.lineSequence().firstOrNull() ?: ""
+    val statusCode = Regex("^HTTP/\\\\S+\\\\s+(\\\\d+)").find(firstLine)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    val headersLower = headStr.lowercase()
+    val bodyStart = sepIdx + sepLen
+    val bodySlice = raw.copyOfRange(bodyStart, raw.size)
+
+    if (headersLower.contains("transfer-encoding: chunked")) {
+      return statusCode to decodeChunked(bodySlice)
+    }
+    return statusCode to String(bodySlice, Charsets.UTF_8)
+  }
+
+  private fun decodeChunked(bytes: ByteArray): String {
+    val bos = ByteArrayOutputStream()
+    var pos = 0
+    while (pos < bytes.size) {
+      var lineEnd = pos
+      while (lineEnd < bytes.size - 1 && !(bytes[lineEnd] == 13.toByte() && bytes[lineEnd + 1] == 10.toByte())) {
+        lineEnd++
+      }
+      val sizeStr = String(bytes, pos, (lineEnd - pos).coerceAtLeast(0), Charsets.US_ASCII)
+        .split(';')[0].trim()
+      val chunkSize = sizeStr.toIntOrNull(16) ?: break
+      pos = (lineEnd + 2).coerceAtMost(bytes.size)
+      if (chunkSize == 0) break
+      val copyLen = chunkSize.coerceAtMost(bytes.size - pos)
+      if (copyLen > 0) {
+        bos.write(bytes, pos, copyLen)
+        pos += copyLen
+      }
+      if (pos + 1 < bytes.size && bytes[pos] == 13.toByte() && bytes[pos + 1] == 10.toByte()) {
+        pos += 2
+      }
+    }
+    return String(bos.toByteArray(), Charsets.UTF_8)
   }
 
   @ReactMethod
@@ -1836,22 +1985,41 @@ class MySpaceWifiSyncModule(reactContext: ReactApplicationContext) :
       val peers = linkedMapOf<String, JSONObject>()
 
       try {
-        socket = DatagramSocket(null).apply {
-          reuseAddress = true
-          broadcast = true
-          soTimeout = 350
-          bind(InetSocketAddress(48929))
+        socket = try {
+          DatagramSocket(null).apply {
+            reuseAddress = true
+            broadcast = true
+            soTimeout = 350
+            bind(InetSocketAddress(48929))
+          }
+        } catch (_: Throwable) {
+          DatagramSocket(0).apply {
+            broadcast = true
+            soTimeout = 350
+          }
         }
 
-        // Send an active probe so desktops respond immediately instead of waiting for periodic beacon
+        // Send active probe to 255.255.255.255 and each LAN interface directed broadcast
+        val targets = linkedSetOf("255.255.255.255")
         try {
-          val probeBytes = JSONObject().apply {
-            put("service", "myspace-lan-probe")
-          }.toString().toByteArray(Charsets.UTF_8)
-          val broadcastAddr = InetAddress.getByName("255.255.255.255")
-          socket.send(DatagramPacket(probeBytes, probeBytes.size, broadcastAddr, 48929))
-        } catch (_: Throwable) {
-          // Passive beacon listening continues even if broadcast send is restricted
+          val nifs = NetworkInterface.getNetworkInterfaces()
+          while (nifs != null && nifs.hasMoreElements()) {
+            val nif = nifs.nextElement()
+            if (!nif.isUp || nif.isLoopback || isVirtualOrCellInterface(nif.name, nif.isVirtual)) continue
+            for (ia in nif.interfaceAddresses) {
+              ia.broadcast?.hostAddress?.let { targets.add(it) }
+            }
+          }
+        } catch (_: Throwable) {}
+
+        val probeBytes = JSONObject().apply {
+          put("service", "myspace-lan-probe")
+        }.toString().toByteArray(Charsets.UTF_8)
+        for (target in targets) {
+          try {
+            val bcastAddr = InetAddress.getByName(target)
+            socket.send(DatagramPacket(probeBytes, probeBytes.size, bcastAddr, 48929))
+          } catch (_: Throwable) {}
         }
 
         val deadline = System.currentTimeMillis() + clampedTimeout
@@ -1873,6 +2041,8 @@ class MySpaceWifiSyncModule(reactContext: ReactApplicationContext) :
                   put("platform", json.optString("platform", "desktop"))
                   put("host", peerHost)
                   put("port", json.optInt("port", 0))
+                  val hostsArr = json.optJSONArray("hosts")
+                  if (hostsArr != null) put("hosts", hostsArr)
                 }
                 peers[deviceId] = entry
               }
@@ -1884,7 +2054,7 @@ class MySpaceWifiSyncModule(reactContext: ReactApplicationContext) :
           }
         }
       } catch (_: Throwable) {
-        // Port unavailable or network restricted; return whatever peers were discovered cleanly
+        // Return any peers captured cleanly
       } finally {
         try { socket?.close() } catch (_: Throwable) {}
         try {

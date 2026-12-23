@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
-  ArrowUpDown,
   Bold,
   BookOpen,
+  Cake,
   Calendar as CalIcon,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Code,
   Edit3,
@@ -24,22 +26,23 @@ import {
   Maximize2,
   Mic,
   Moon,
-  MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
   Plus,
+  Printer,
   Quote,
+  Redo2,
+  RotateCcw,
   Search,
   Settings,
   Sliders,
-  SlidersHorizontal,
   Sparkles,
   StickyNote as StickyIcon,
   Sun,
   Trash2,
   Underline,
-  Cake,
+  Undo2,
   X,
 } from 'lucide-react';
 import {
@@ -50,17 +53,26 @@ import {
   Folder,
   NoteKind,
   NoteRevisionRecord,
+  PriorityLevel,
   RichBlock,
   SavedLinkRecord,
   StickyNote,
 } from '@shared/types/models';
-import { getDesktopDatabase, mergeIncomingDesktopSyncOps } from './desktopDb';
+import {
+  getDesktopDatabase,
+  getOrCreateDesktopIdentity,
+  mergeIncomingDesktopSyncOps,
+  persistDesktopDb,
+  pushDesktopBridgeMetadata,
+  queryDesktopOutgoingSince,
+} from './desktopDb';
 import {
   createDesktopFolder,
-  deleteDesktopAudioNote,
-  deleteDesktopChecklist,
+  DEFAULT_DESKTOP_PREFS,
   deleteDesktopFolder,
+  deleteDesktopNotePermanent,
   DesktopNoteRow,
+  DesktopPreferences,
   listDesktopAudioNotes,
   listDesktopBirthdays,
   listDesktopChecklists,
@@ -72,18 +84,16 @@ import {
   listNoteRevisionsDesktop,
   loadDesktopSettings,
   newId,
-  renameDesktopAudioNote,
-  saveDesktopAudioNote,
-  saveDesktopBirthday,
-  saveDesktopChecklist,
-  saveDesktopEvent,
-  saveDesktopLink,
   saveDesktopNote,
   saveDesktopSettings,
-  saveDesktopSticky,
+  updateDesktopFolder,
 } from './desktopRepo';
 import { VaultPanel } from './VaultPanel';
 import { SyncPairingPanel } from './SyncPairingPanel';
+import { CalendarWorkspace, BirthdaysWorkspace } from './components/CalendarWorkspaces';
+import { LinksWorkspace, AudioWorkspace } from './components/LinksAudioWorkspaces';
+import { ChecklistsWorkspace, StickiesWorkspace } from './components/ChecklistsStickiesWorkspaces';
+import { StudioSettingsWorkspace } from './components/StudioSettingsWorkspace';
 
 type NavSection =
   | 'notes'
@@ -101,247 +111,297 @@ type NavSection =
   | 'sync'
   | 'settings';
 
+const NOTE_SECTION_FILTER: Partial<Record<NavSection, NoteKind>> = {
+  journal: 'journal',
+  memories: 'memory',
+  stories: 'story',
+};
+
+const FOLDER_COLORS = ['#B57424', '#3E8473', '#6D68B5', '#C25464', '#3F6EA6'];
+
+function QuickCaptureWindow() {
+  const [kind, setKind] = useState<'note' | 'journal' | 'memory' | 'gratitude'>('note');
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+
+  return (
+    <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10, height: '100%' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <strong style={{ color: 'var(--accent)', fontSize: 15 }}>Quick Capture</strong>
+        <select className="select" style={{ width: 130 }} value={kind} onChange={(e) => setKind(e.target.value as any)}>
+          <option value="note">Note</option>
+          <option value="journal">Journal</option>
+          <option value="memory">Memory</option>
+          <option value="gratitude">Gratitude</option>
+        </select>
+      </div>
+      <input className="input" placeholder="Title (optional)..." value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
+      <textarea className="textarea" placeholder="Capture offline immediately..." value={body} onChange={(e) => setBody(e.target.value)} style={{ flex: 1, resize: 'none' }} />
+      <button
+        className="btn primary"
+        style={{ justifyContent: 'center' }}
+        onClick={() => window.myspaceDesktop?.submitQuickCapture({ kind, title, body })}
+      >
+        Save to MySpace
+      </button>
+    </div>
+  );
+}
+
 export function App() {
-  const isQuickMode =
-    typeof window !== 'undefined' &&
-    new URLSearchParams(window.location.search).get('quick') === '1';
+  const isQuick = useMemo(() => new URLSearchParams(window.location.search).get('quick') === '1', []);
+  if (isQuick) return <QuickCaptureWindow />;
+  return <MainDesktopApp />;
+}
 
-  const [ready, setReady] = useState(false);
+function MainDesktopApp() {
+  const [prefs, setPrefs] = useState<DesktopPreferences>(DEFAULT_DESKTOP_PREFS);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [section, setSection] = useState<NavSection>('notes');
-  const [themeMode, setThemeMode] = useState<'light' | 'dark'>('light');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [distractionFree, setDistractionFree] = useState(false);
-  const [listWidth, setListWidth] = useState(320);
+  const [focusMode, setFocusMode] = useState(false);
+  const [winWidth, setWinWidth] = useState(() => window.innerWidth);
 
-  // Notes & Editor state
-  const [folders, setFolders] = useState<Folder[]>([]);
-  const [notes, setNotes] = useState<DesktopNoteRow[]>([]);
-  const [activeFolderId, setActiveFolderId] = useState<string | null | undefined>(undefined);
-  const [smartFilter, setSmartFilter] = useState<
-    'all' | 'pinned' | 'favourites' | 'archived' | 'hidden' | 'locked' | 'trash'
-  >('all');
-  const [sortBy, setSortBy] = useState<
-    'pinned_first' | 'updated_desc' | 'created_desc' | 'alpha_asc'
-  >('pinned_first');
+  const [smartView, setSmartView] = useState<'all' | 'pinned' | 'favourites' | 'archived' | 'hidden' | 'locked' | 'trash'>('all');
+  const [sortBy, setSortBy] = useState<DesktopPreferences['defaultNoteSort']>('pinned_first');
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null | undefined>(undefined);
+  const [foldersCollapsed, setFoldersCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedNote, setSelectedNote] = useState<DesktopNoteRow | null>(null);
-  const [isEditingNote, setIsEditingNote] = useState(false);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [draftBody, setDraftBody] = useState('');
-  const [showRevisions, setShowRevisions] = useState(false);
-  const [revisions, setRevisions] = useState<NoteRevisionRecord[]>([]);
-  const [newFolderName, setNewFolderName] = useState('');
-  const [findInNote, setFindInNote] = useState('');
-  const [findOpen, setFindOpen] = useState(false);
-  const [voiceListening, setVoiceListening] = useState(false);
-  const [voiceLang, setVoiceLang] = useState<'en-IN' | 'hi-IN' | 'en-US'>('en-IN');
-  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
-  const draftBodyRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Feature collections state
+  const [notes, setNotes] = useState<DesktopNoteRow[]>([]);
+  const [folders, setFolders] = useState<Folder[]>([]);
   const [checklists, setChecklists] = useState<ChecklistList[]>([]);
-  const [newChecklistTitle, setNewChecklistTitle] = useState('');
-  const [newChecklistItemText, setNewChecklistItemText] = useState<Record<string, string>>({});
-  const [chkSearch, setChkSearch] = useState('');
-  const [chkFilter, setChkFilter] = useState<'all' | 'active' | 'completed' | 'pinned' | 'favourite' | 'archived'>('all');
-  const [chkSortBy, setChkSortBy] = useState<'updated_desc' | 'created_desc' | 'alpha_asc' | 'completion_desc'>('updated_desc');
-  const [chkFilterOpen, setChkFilterOpen] = useState(false);
-  const [chkSortOpen, setChkSortOpen] = useState(false);
-  const [chkMenuId, setChkMenuId] = useState<string | null>(null);
-  const [chkReorderId, setChkReorderId] = useState<string | null>(null);
   const [links, setLinks] = useState<SavedLinkRecord[]>([]);
-  const [newLinkUrl, setNewLinkUrl] = useState('');
-  const [newLinkTitle, setNewLinkTitle] = useState('');
+  const [audioNotes, setAudioNotes] = useState<AudioNoteRecord[]>([]);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [birthdays, setBirthdays] = useState<BirthdayRecord[]>([]);
   const [stickies, setStickies] = useState<StickyNote[]>([]);
-  const [calCompact, setCalCompact] = useState(true);
-  const [newEvTitle, setNewEvTitle] = useState('');
-  const [newEvDate, setNewEvDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [newBdayName, setNewBdayName] = useState('');
-  const [newBdayDate, setNewBdayDate] = useState('1998-05-15');
-  const [audioClips, setAudioClips] = useState<AudioNoteRecord[]>([]);
-  const [recordingAudio, setRecordingAudio] = useState(false);
-  const [audioStatus, setAudioStatus] = useState<string | null>(null);
-  const [recStartedAt, setRecStartedAt] = useState<number | null>(null);
-  const mediaRecRef = useRef<MediaRecorder | null>(null);
-  const resizingRef = useRef(false);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Quick capture popup state
-  const [qcTitle, setQcTitle] = useState('');
-  const [qcBody, setQcBody] = useState('');
+  // Active Note & Editor state
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editBlocks, setEditBlocks] = useState<RichBlock[]>([]);
+  const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
+  const [isEditingMode, setIsEditingMode] = useState(false);
+  const [undoStack, setUndoStack] = useState<Array<{ title: string; blocks: RichBlock[] }>>([]);
+  const [redoStack, setRedoStack] = useState<Array<{ title: string; blocks: RichBlock[] }>>([]);
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [revisions, setRevisions] = useState<NoteRevisionRecord[]>([]);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [toastMsg, setToastMsg] = useState('');
+
+  // Folder / Confirmation / Context menu state
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderText, setRenameFolderText] = useState('');
+  const [confirmModal, setConfirmModal] = useState<
+    | null
+    | { title: string; message: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
+  >(null);
+  const [contextMenu, setContextMenu] = useState<
+    | null
+    | { x: number; y: number; type: 'note'; note: DesktopNoteRow }
+    | { x: number; y: number; type: 'folder'; folder: Folder }
+  >(null);
+
+  // Resizable split pane
+  const [splitRatio, setSplitRatio] = useState(0.31);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg((prev) => (prev === msg ? '' : prev)), 3200);
+  }, []);
+
+  const applyThemeVars = useCallback((p: DesktopPreferences) => {
+    const root = document.documentElement;
+    root.dataset.theme = p.themeMode;
+    root.dataset.accent = p.accentId;
+    root.dataset.density = p.density;
+    root.style.setProperty('--radius', `${p.cornerRadius}px`);
+    root.style.setProperty('--font-scale', String(p.fontScale));
+  }, []);
 
   const loadAll = useCallback(async () => {
     await getDesktopDatabase();
-    const prefs = await loadDesktopSettings();
-    setThemeMode(prefs.themeMode);
-    setSidebarCollapsed(prefs.sidebarCollapsed);
-    setCalCompact(prefs.compactCalendar);
-
-    const kindFilter: NoteKind | 'all' =
-      section === 'journal'
-        ? 'journal'
-        : section === 'memories'
-        ? 'memory'
-        : section === 'stories'
-        ? 'story'
-        : 'all';
-
-    const [flds, nts, chks, lnks, evs, bdays, stks, auds] = await Promise.all([
-      listDesktopFolders(),
+    const kind = NOTE_SECTION_FILTER[section] ?? 'all';
+    const [nts, flds, chks, lnks, auds, evs, bdays, stks] = await Promise.all([
       listDesktopNotes({
         query: searchQuery,
-        kind: kindFilter,
-        smartView: smartFilter,
-        folderId: activeFolderId,
+        kind,
+        smartView,
+        folderId: selectedFolderId === undefined ? undefined : selectedFolderId,
         sortBy,
       }),
+      listDesktopFolders(),
       listDesktopChecklists(),
       listDesktopLinks(),
+      listDesktopAudioNotes(),
       listDesktopEvents(),
       listDesktopBirthdays(),
       listDesktopStickies(),
-      listDesktopAudioNotes(),
     ]);
-    setFolders(flds);
     setNotes(nts);
+    setFolders(flds);
     setChecklists(chks);
     setLinks(lnks);
+    setAudioNotes(auds);
     setEvents(evs);
     setBirthdays(bdays);
     setStickies(stks);
-    setAudioClips(auds);
-    setReady(true);
-  }, [section, searchQuery, smartFilter, activeFolderId, sortBy]);
+  }, [section, searchQuery, smartView, selectedFolderId, sortBy]);
+
+  // Boot & Electron Main IPC Sync RPC listeners
+  useEffect(() => {
+    (async () => {
+      await getDesktopDatabase();
+      await getOrCreateDesktopIdentity();
+      await pushDesktopBridgeMetadata();
+      const loaded = await loadDesktopSettings();
+      setPrefs(loaded);
+      setSidebarCollapsed(loaded.sidebarCollapsed);
+      setSplitRatio(loaded.splitRatio || 0.31);
+      setSortBy(loaded.defaultNoteSort || 'pinned_first');
+      applyThemeVars(loaded);
+      setPrefsLoaded(true);
+      await loadAll();
+    })();
+  }, [applyThemeVars]);
 
   useEffect(() => {
-    if (isQuickMode) return;
-    loadAll();
-  }, [loadAll, isQuickMode]);
+    if (prefsLoaded) loadAll();
+  }, [prefsLoaded, loadAll]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', themeMode);
-  }, [themeMode]);
+    const onResize = () => setWinWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   useEffect(() => {
-    const unsubOps = window.myspaceDesktop?.onIncomingSyncOps(async ({ ops }) => {
-      if (ops && ops.length > 0) {
-        await mergeIncomingDesktopSyncOps(ops);
-        loadAll();
+    const unsubIncoming = window.myspaceDesktop?.onIncomingSyncOps(async ({ ops }) => {
+      const count = await mergeIncomingDesktopSyncOps(ops || [], prefsRef.current.syncVaultOptIn);
+      if (count > 0) loadAll();
+    });
+    const unsubApplyRpc = window.myspaceDesktop?.onApplyIncomingRpc?.(async ({ reqId, ops }) => {
+      try {
+        const applied = await mergeIncomingDesktopSyncOps(ops || [], prefsRef.current.syncVaultOptIn);
+        await loadAll();
+        window.myspaceDesktop?.replySyncRpc?.({ reqId, ok: true, data: { applied } });
+      } catch (e: any) {
+        window.myspaceDesktop?.replySyncRpc?.({ reqId, ok: false, error: e?.message || 'Commit failed' });
       }
     });
-    const unsubQc = window.myspaceDesktop?.onQuickCaptureNote(async (data) => {
-      await saveDesktopNote({
+    const unsubFetchRpc = window.myspaceDesktop?.onFetchOutgoingRpc?.(async ({ reqId, sinceHlc, limit }) => {
+      try {
+        const res = await queryDesktopOutgoingSince(sinceHlc, limit ?? 350, prefsRef.current.syncVaultOptIn);
+        window.myspaceDesktop?.replySyncRpc?.({ reqId, ok: true, data: res });
+      } catch (e: any) {
+        window.myspaceDesktop?.replySyncRpc?.({ reqId, ok: false, error: e?.message || 'Read failed' });
+      }
+    });
+    const unsubQuick = window.myspaceDesktop?.onQuickCaptureNote(async (data) => {
+      const created = await saveDesktopNote({
         title: data.title,
-        kind: 'note',
+        kind: (data.kind as NoteKind) || 'note',
         document: {
           version: 1,
-          blocks: [{ id: newId('blk'), type: 'paragraph', spans: [{ text: data.body }] }],
+          blocks: [{ id: newId('blk'), type: 'paragraph', spans: [{ text: data.body || '' }] }],
         },
       });
-      loadAll();
+      setSection('notes');
+      setActiveNoteId(created.id);
+      await loadAll();
+    });
+    const unsubQuitFlush = window.myspaceDesktop?.onPrepareQuitFlush?.(async () => {
+      await persistDesktopDb();
+      window.myspaceDesktop?.ackQuitFlush?.();
     });
     return () => {
-      unsubOps?.();
-      unsubQc?.();
+      unsubIncoming?.();
+      unsubApplyRpc?.();
+      unsubFetchRpc?.();
+      unsubQuick?.();
+      unsubQuitFlush?.();
     };
   }, [loadAll]);
 
-  const selectNoteForView = async (n: DesktopNoteRow, forceEdit = false) => {
-    setSelectedNote(n);
-    setDraftTitle(n.title);
-    setDraftBody(n.plainText);
-    setIsEditingNote(forceEdit);
-    if (showRevisions) {
-      setRevisions(await listNoteRevisionsDesktop(n.id));
-    }
+  const updatePrefs = async (patch: Partial<DesktopPreferences>) => {
+    const next = await saveDesktopSettings(patch);
+    setPrefs(next);
+    applyThemeVars(next);
   };
 
-  const handleSaveCurrentNote = useCallback(async () => {
-    if (!selectedNote) return;
-    const blocks: RichBlock[] = draftBody.split('\n').map((line) => ({
-      id: newId('blk'),
-      type: 'paragraph',
-      spans: [{ text: line }],
-    }));
-    const saved = await saveDesktopNote({
-      ...selectedNote,
-      title: draftTitle,
-      document: { version: 1, blocks },
-    });
-    setSelectedNote(saved);
-    setIsEditingNote(false);
-    await loadAll();
-  }, [selectedNote, draftTitle, draftBody, loadAll]);
+  const activeNote = useMemo(() => notes.find((n) => n.id === activeNoteId) ?? null, [notes, activeNoteId]);
 
-  const handleCreateNewNote = useCallback(
-    async (kindOverride?: NoteKind) => {
-      const k: NoteKind =
-        kindOverride ??
-        (section === 'journal'
-          ? 'journal'
-          : section === 'memories'
-          ? 'memory'
-          : section === 'stories'
-          ? 'story'
-          : 'note');
-      const created = await saveDesktopNote({
-        title: '',
-        kind: k,
-        folderId: typeof activeFolderId === 'string' ? activeFolderId : null,
-      });
-      await loadAll();
-      selectNoteForView(created, true);
+  const selectNote = useCallback(
+    (note: DesktopNoteRow, startEditing?: boolean) => {
+      setActiveNoteId(note.id);
+      setEditTitle(note.title);
+      setEditBlocks(
+        note.document.blocks?.length
+          ? note.document.blocks
+          : [{ id: newId('blk'), type: 'paragraph', spans: [{ text: '' }] }],
+      );
+      setUndoStack([]);
+      setRedoStack([]);
+      const openEdit =
+        startEditing !== undefined
+          ? startEditing
+          : prefs.noteOpenMode === 'edit'
+          ? true
+          : prefs.noteOpenMode === 'read'
+          ? false
+          : isEditingMode;
+      setIsEditingMode(openEdit);
+      setRevisionsOpen(false);
     },
-    [section, activeFolderId, loadAll],
+    [prefs.noteOpenMode, isEditingMode],
   );
 
-  // Desktop keyboard shortcuts
-  useEffect(() => {
-    if (isQuickMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'n') {
-        e.preventDefault();
-        handleCreateNewNote();
-      } else if (mod && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      } else if (mod && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        handleSaveCurrentNote();
-      } else if (mod && e.key.toLowerCase() === 'e') {
-        e.preventDefault();
-        if (selectedNote) setIsEditingNote((v) => !v);
-      } else if (mod && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        if (e.shiftKey) setDistractionFree((v) => !v);
-        else setFindOpen((v) => !v);
-      } else if (mod && e.key === '\\') {
-        e.preventDefault();
-        setSidebarCollapsed((v) => !v);
-      } else if (mod && e.key.toLowerCase() === 'l') {
-        e.preventDefault();
-        setSection('vault');
-      } else if (e.key === 'F11') {
-        e.preventDefault();
-        window.myspaceDesktop?.toggleFullscreen();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isQuickMode, handleCreateNewNote, handleSaveCurrentNote, selectedNote]);
+  const createNewNote = async (kindOverride?: NoteKind, initialTitle = '', initialBody = '') => {
+    const kind = kindOverride ?? NOTE_SECTION_FILTER[section] ?? 'note';
+    const created = await saveDesktopNote({
+      title: initialTitle,
+      kind,
+      folderId: typeof selectedFolderId === 'string' ? selectedFolderId : null,
+      document: {
+        version: 1,
+        blocks: [{ id: newId('blk'), type: 'paragraph', spans: [{ text: initialBody }] }],
+      },
+    });
+    await loadAll();
+    selectNote(created, true);
+  };
 
-  // Drag-and-drop resizer
+  const saveCurrentNote = useCallback(async () => {
+    if (!activeNote) return;
+    await saveDesktopNote({
+      ...activeNote,
+      title: editTitle,
+      document: { version: 1, blocks: editBlocks },
+    });
+    await loadAll();
+    showToast('Saved locally');
+  }, [activeNote, editTitle, editBlocks, loadAll, showToast]);
+
+  // Split pane mouse resize handler
   useEffect(() => {
+    if (!draggingSplit) return;
     const onMove = (e: MouseEvent) => {
-      if (!resizingRef.current) return;
-      const offsetLeft = sidebarCollapsed ? 62 : 214;
-      setListWidth(Math.max(240, Math.min(500, e.clientX - offsetLeft)));
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      const rawRatio = (e.clientX - rect.left) / Math.max(rect.width, 1);
+      setSplitRatio(Math.max(0.22, Math.min(0.48, rawRatio)));
     };
     const onUp = () => {
-      resizingRef.current = false;
+      setDraggingSplit(false);
+      updatePrefs({ splitRatio });
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -349,1312 +409,945 @@ export function App() {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [sidebarCollapsed]);
+  }, [draggingSplit, splitRatio]);
 
-  const applySpokenText = (txt: string, target: 'note' | 'checklist' | 'calendar' = 'note', checklistId?: string) => {
-    const clean = txt.trim();
-    if (!clean) return;
-    if (target === 'checklist' && checklistId) {
-      setNewChecklistItemText((p) => ({
-        ...p,
-        [checklistId]: p[checklistId]?.trim() ? `${p[checklistId].trimEnd()} ${clean}` : clean,
-      }));
-      return;
-    }
-    if (target === 'calendar') {
-      setNewEvTitle((prev) => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean));
-      return;
-    }
-    setIsEditingNote(true);
-    const el = draftBodyRef.current;
-    const start = el?.selectionStart ?? draftBody.length;
-    const end = el?.selectionEnd ?? start;
-    setDraftBody((prev) => {
-      const before = prev.slice(0, start);
-      const after = prev.slice(end);
-      const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-      const trail = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
-      return `${before}${lead}${clean}${trail}${after}`;
-    });
-  };
-
-  const startVoiceDictation = async (
-    target: 'note' | 'checklist' | 'calendar' = 'note',
-    checklistId?: string,
-  ) => {
-    if (voiceListening) return;
-    setVoiceStatus(null);
-    const w = window as unknown as {
-      SpeechRecognition?: new () => any;
-      webkitSpeechRecognition?: new () => any;
-    };
-    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-
-    if (window.myspaceDesktop?.listenVoiceOnce && window.myspaceDesktop?.platform === 'win32') {
-      setVoiceListening(true);
-      setVoiceStatus('Listening via Windows Speech... Speak now');
-      try {
-        const res = await window.myspaceDesktop.listenVoiceOnce(voiceLang);
-        setVoiceListening(false);
-        if (res?.ok && res.text) {
-          setVoiceStatus(null);
-          applySpokenText(res.text, target, checklistId);
-          return;
-        }
-        setVoiceStatus(res?.error || 'No speech heard. Try speaking clearly near the mic.');
-        return;
-      } catch {
-        setVoiceListening(false);
-        setVoiceStatus('Could not access Windows Speech engine right now.');
-        return;
+  // Keyboard shortcuts + Escape stack dismissal
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (contextMenu) { setContextMenu(null); return; }
+        if (confirmModal) { setConfirmModal(null); return; }
+        if (revisionsOpen) { setRevisionsOpen(false); return; }
       }
-    }
-
-    if (!Ctor) {
-      setVoiceStatus('Voice typing is unavailable in this window.');
-      return;
-    }
-    const rec = new Ctor();
-    rec.lang = voiceLang;
-    rec.interimResults = false;
-    setVoiceListening(true);
-    setVoiceStatus('Listening... Speak now');
-    rec.onresult = (ev: any) => {
-      const txt = ev.results?.[0]?.[0]?.transcript || '';
-      if (txt) {
-        applySpokenText(txt, target, checklistId);
-        setVoiceStatus(null);
+      if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        createNewNote();
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSection('notes');
+        setTimeout(() => searchInputRef.current?.focus(), 40);
+      } else if (e.ctrlKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveCurrentNote();
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        setIsEditingMode((v) => !v);
+      } else if (e.ctrlKey && e.key === '\\') {
+        e.preventDefault();
+        setSidebarCollapsed((v) => {
+          const next = !v;
+          updatePrefs({ sidebarCollapsed: next });
+          return next;
+        });
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFocusMode((v) => !v);
+      } else if (e.key === 'F11') {
+        e.preventDefault();
+        window.myspaceDesktop?.toggleFullscreen();
       }
     };
-    rec.onend = () => setVoiceListening(false);
-    rec.onerror = () => {
-      setVoiceListening(false);
-      setVoiceStatus('Voice typing requires microphone access.');
-    };
-    rec.start();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saveCurrentNote, contextMenu, confirmModal, revisionsOpen]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [contextMenu]);
+
+  const pushHistory = (nextTitle: string, nextBlocks: RichBlock[]) => {
+    setUndoStack((u) => [...u.slice(-24), { title: editTitle, blocks: editBlocks }]);
+    setRedoStack([]);
+    setEditTitle(nextTitle);
+    setEditBlocks(nextBlocks);
   };
 
-  const toggleAudioRecording = async () => {
-    setAudioStatus(null);
-    if (recordingAudio && mediaRecRef.current) {
-      mediaRecRef.current.stop();
-      setRecordingAudio(false);
+  const updateBlockText = (idx: number, text: string) => {
+    const next = editBlocks.map((b, i) => (i === idx ? { ...b, spans: [{ text }] } : b));
+    pushHistory(editTitle, next);
+  };
+
+  const insertBlock = (type: RichBlock['type']) => {
+    const nb: RichBlock = {
+      id: newId('blk'),
+      type,
+      checked: type === 'checklist' ? false : undefined,
+      spans: [{ text: '' }],
+    };
+    const next = [...editBlocks, nb];
+    pushHistory(editTitle, next);
+    setFocusedBlockId(nb.id);
+  };
+
+  const applyFormatToFocused = (mark: 'bold' | 'italic' | 'underline') => {
+    const targetIdx = editBlocks.findIndex((b) => b.id === focusedBlockId);
+    const idx = targetIdx >= 0 ? targetIdx : editBlocks.length - 1;
+    if (idx < 0) return;
+    const next = editBlocks.map((b, i) =>
+      i === idx
+        ? {
+            ...b,
+            spans: b.spans.map((s) => ({
+              ...s,
+              style: { ...(s.style || {}), [mark]: !s.style?.[mark] },
+            })),
+          }
+        : b,
+    );
+    pushHistory(editTitle, next);
+  };
+
+  const openHistory = async () => {
+    if (!activeNote) return;
+    setRevisions(await listNoteRevisionsDesktop(activeNote.id));
+    setRevisionsOpen((v) => !v);
+  };
+
+  const runVoiceDictation = async () => {
+    if (!window.myspaceDesktop?.listenVoiceOnce) {
+      showToast('Voice dictation runs on Windows Desktop.');
       return;
     }
+    setVoiceBusy(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mr = new MediaRecorder(stream);
-      const chunks: Blob[] = [];
-      const started = Date.now();
-      setRecStartedAt(started);
-      mr.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-      mr.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        try {
-          const blob = new Blob(chunks, { type: 'audio/webm' });
-          const id = newId('aud');
-          const buf = new Uint8Array(await blob.arrayBuffer());
-          const savedUri = window.myspaceDesktop?.saveAudioFile
-            ? await window.myspaceDesktop.saveAudioFile(`${id}.webm`, Array.from(buf))
-            : URL.createObjectURL(blob);
-          const now = Date.now();
-          const rec: AudioNoteRecord = {
-            id,
-            title: `Voice Note ${new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-            audioUri: savedUri,
-            durationMs: Math.max(500, now - started),
-            sizeBytes: buf.byteLength,
-            waveform: [0.3, 0.55, 0.7, 0.45, 0.65, 0.4],
-            transcript: '',
-            linkedNoteId: null,
-            folderId: null,
-            categoryId: null,
-            tags: [],
-            isPinned: false,
-            isFavourite: false,
-            isArchived: false,
-            isHidden: false,
-            isLocked: false,
-            isDeleted: false,
-            createdAt: now,
-            updatedAt: now,
-          };
-          await saveDesktopAudioNote(rec);
-          setRecStartedAt(null);
-          await loadAll();
-        } catch {
-          setAudioStatus('Could not save audio recording on disk.');
+      const res = await window.myspaceDesktop.listenVoiceOnce('en-IN');
+      if (res.ok && res.text) {
+        if (!isEditingMode) setIsEditingMode(true);
+        const targetIdx = editBlocks.findIndex((b) => b.id === focusedBlockId);
+        const idx = targetIdx >= 0 ? targetIdx : editBlocks.length - 1;
+        if (idx >= 0) {
+          const prevText = editBlocks[idx]?.spans.map((s) => s.text).join('') ?? '';
+          const appended = prevText ? `${prevText} ${res.text}` : res.text;
+          updateBlockText(idx, appended);
+        } else {
+          pushHistory(editTitle, [{ id: newId('blk'), type: 'paragraph', spans: [{ text: res.text }] }]);
         }
-      };
-      mediaRecRef.current = mr;
-      mr.start(250);
-      setRecordingAudio(true);
-    } catch {
-      setAudioStatus('Please allow microphone access in Windows Privacy settings to record audio.');
+      } else if (res.error) {
+        showToast(res.error);
+      }
+    } finally {
+      setVoiceBusy(false);
     }
   };
 
-  const wrapFormatting = (prefix: string, suffix: string) => {
-    if (!isEditingNote) setIsEditingNote(true);
-    setDraftBody((prev) => `${prev}${prev.endsWith('\n') || !prev ? '' : '\n'}${prefix}text${suffix}`);
-  };
+  const effectiveSidebarCollapsed = sidebarCollapsed || winWidth < 900;
+  const wordStats = useMemo(() => {
+    const plain = editBlocks.map((b) => b.spans.map((s) => s.text).join('')).join(' ').trim();
+    const words = plain ? plain.split(/\s+/).length : 0;
+    return { words, chars: plain.length };
+  }, [editBlocks]);
 
-  if (isQuickMode) {
-    return (
-      <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10, height: '100vh', background: 'var(--bg)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ color: 'var(--accent)' }}>MySpace Quick Capture</strong>
-          <span className="badge">Ctrl+Alt+N</span>
-        </div>
-        <input
-          className="input"
-          placeholder="Quick title..."
-          value={qcTitle}
-          onChange={(e) => setQcTitle(e.target.value)}
-          autoFocus
-        />
-        <textarea
-          className="textarea"
-          style={{ flex: 1, resize: 'none' }}
-          placeholder="Jot down a thought, reminder or link..."
-          value={qcBody}
-          onChange={(e) => setQcBody(e.target.value)}
-        />
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="btn" onClick={() => window.close()}>Cancel</button>
-          <button
-            className="btn primary"
-            onClick={() => {
-              window.myspaceDesktop?.submitQuickCapture({ kind: 'note', title: qcTitle, body: qcBody });
-            }}
-          >
-            Save to MySpace
-          </button>
-        </div>
-      </div>
-    );
-  }
+  const navItems: Array<{ id: NavSection; label: string; icon: React.ReactNode; count?: number }> = [
+    { id: 'notes', label: 'Notes', icon: <FileText size={16} />, count: notes.filter((n) => !n.isDeleted && !n.isArchived).length },
+    { id: 'journal', label: 'Journal', icon: <BookOpen size={16} /> },
+    { id: 'memories', label: 'Memories', icon: <Sparkles size={16} /> },
+    { id: 'stories', label: 'Stories', icon: <Quote size={16} /> },
+    { id: 'checklists', label: 'Checklists', icon: <CheckSquare size={16} />, count: checklists.filter((c) => !c.isArchived).length },
+    { id: 'links', label: 'Saved Links', icon: <Link2 size={16} />, count: links.length },
+    { id: 'audio', label: 'Audio Notes', icon: <Mic size={16} />, count: audioNotes.length },
+    { id: 'calendar', label: 'Calendar', icon: <CalIcon size={16} />, count: events.length },
+    { id: 'birthdays', label: 'Birthdays', icon: <Cake size={16} />, count: birthdays.length },
+    { id: 'stickies', label: 'Sticky Board', icon: <StickyIcon size={16} />, count: stickies.length },
+    { id: 'vault', label: 'Vault', icon: <KeyRound size={16} /> },
+    { id: 'studio', label: 'Studio', icon: <Sliders size={16} /> },
+    { id: 'sync', label: 'Sync & Devices', icon: <Cloud size={16} /> },
+    { id: 'settings', label: 'Settings', icon: <Settings size={16} /> },
+  ];
 
-  if (!ready) {
-    return (
-      <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center' }}>
-        <strong>Loading MySpace Desktop workspace...</strong>
-      </div>
-    );
-  }
-
-  const isNotesLike = section === 'notes' || section === 'journal' || section === 'memories' || section === 'stories';
+  const isNotesDomain = section === 'notes' || section === 'journal' || section === 'memories' || section === 'stories';
 
   return (
     <div className="app-shell">
-      {/* Left Collapsible Navigation Sidebar */}
-      {!distractionFree && (
-        <aside className="sidebar" style={{ width: sidebarCollapsed ? 62 : 214 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: sidebarCollapsed ? 'center' : 'space-between', padding: '4px 6px 10px' }}>
-            {!sidebarCollapsed && <strong style={{ fontSize: 17, color: 'var(--accent)' }}>MySpace</strong>}
+      {/* Collapsible Sidebar */}
+      {!focusMode && (
+        <aside className={`sidebar ${effectiveSidebarCollapsed ? 'collapsed' : ''}`}>
+          <div className="brand-row">
+            {!effectiveSidebarCollapsed && <span className="brand-title">MySpace</span>}
             <button
               className="btn"
               style={{ padding: 6 }}
-              onClick={() => setSidebarCollapsed((v) => !v)}
+              onClick={() => {
+                const next = !sidebarCollapsed;
+                setSidebarCollapsed(next);
+                updatePrefs({ sidebarCollapsed: next });
+              }}
               title="Toggle Sidebar (Ctrl+\)"
             >
-              {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+              {effectiveSidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             </button>
           </div>
 
-          {!sidebarCollapsed && (
-            <button
-              className="btn primary"
-              style={{ justifyContent: 'center', marginBottom: 8 }}
-              onClick={() => handleCreateNewNote()}
-            >
-              <Plus size={15} /> New Note (Ctrl+N)
-            </button>
-          )}
+          <button
+            className="btn primary"
+            style={{ width: '100%', justifyContent: 'center', marginBottom: 10 }}
+            onClick={() => {
+              setSection(isNotesDomain ? section : 'notes');
+              createNewNote();
+            }}
+            title="New Note (Ctrl+N)"
+          >
+            <Plus size={15} /> {!effectiveSidebarCollapsed && 'New Note'}
+          </button>
 
-          {(
-            [
-              ['notes', 'Notes', FileText],
-              ['journal', 'Journal', BookOpen],
-              ['memories', 'Memories', Sparkles],
-              ['stories', 'Stories', Quote],
-              ['checklists', 'Checklists', CheckSquare],
-              ['links', 'Saved Links', Link2],
-              ['audio', 'Audio Notes', Mic],
-              ['calendar', 'Calendar', CalIcon],
-              ['birthdays', 'Birthdays', Cake],
-              ['stickies', 'Sticky Board', StickyIcon],
-              ['vault', 'Credentials Vault', KeyRound],
-              ['studio', 'MySpace Studio', Sliders],
-              ['sync', 'Sync & Devices', Cloud],
-              ['settings', 'Settings', Settings],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              className={`sidebar-btn ${section === id ? 'active' : ''}`}
-              onClick={() => {
-                setSection(id);
-                setActiveFolderId(undefined);
-              }}
-              title={label}
-            >
-              <Icon size={16} />
-              {!sidebarCollapsed && <span>{label}</span>}
-            </button>
-          ))}
+          <div className="sidebar-nav-scroll">
+            {navItems.map((it) => (
+              <button
+                key={it.id}
+                className={`nav-btn ${section === it.id ? 'active' : ''}`}
+                onClick={() => {
+                  setSection(it.id);
+                  if (it.id === 'notes') setSelectedFolderId(undefined);
+                }}
+                title={it.label}
+              >
+                {it.icon}
+                {!effectiveSidebarCollapsed && <span style={{ flex: 1 }}>{it.label}</span>}
+                {!effectiveSidebarCollapsed && typeof it.count === 'number' && it.count > 0 && (
+                  <span className="nav-count">{it.count}</span>
+                )}
+              </button>
+            ))}
+          </div>
 
-          <div style={{ flex: 1 }} />
-
-          <div style={{ display: 'flex', gap: 6, justifyContent: sidebarCollapsed ? 'center' : 'space-between', paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+          <div className="sidebar-footer">
             <button
               className="btn"
-              style={{ padding: 6 }}
-              onClick={() => {
-                const next = themeMode === 'light' ? 'dark' : 'light';
-                setThemeMode(next);
-                saveDesktopSettings({ themeMode: next, sidebarCollapsed, splitRatio: 0.32, compactCalendar: calCompact });
-              }}
+              style={{ flex: 1, padding: 6 }}
+              onClick={() => updatePrefs({ themeMode: prefs.themeMode === 'light' ? 'dark' : 'light' })}
               title="Toggle Light / Dark Theme"
             >
-              {themeMode === 'light' ? <Moon size={15} /> : <Sun size={15} />}
+              {prefs.themeMode === 'light' ? <Moon size={14} /> : <Sun size={14} />}
             </button>
-            {!sidebarCollapsed && (
+            {!effectiveSidebarCollapsed && (
               <button
                 className="btn"
-                style={{ padding: 6 }}
+                style={{ flex: 1, padding: 6 }}
                 onClick={() => window.myspaceDesktop?.toggleFullscreen()}
                 title="Fullscreen (F11)"
               >
-                <Maximize2 size={15} />
+                <Maximize2 size={14} />
               </button>
             )}
           </div>
         </aside>
       )}
 
-      {/* Split View for Notes / Journal / Memories / Stories */}
-      {isNotesLike ? (
-        <>
-          {!distractionFree && (
-            <>
-              <div className="list-pane" style={{ width: listWidth }}>
-                <div style={{ padding: 10, borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <div style={{ position: 'relative', flex: 1 }}>
-                      <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
-                      <input
-                        ref={searchInputRef}
-                        className="input"
-                        style={{ paddingLeft: 30 }}
-                        placeholder="Search (Ctrl+K)..."
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                      />
-                    </div>
-                    <button className="btn primary" onClick={() => handleCreateNewNote()}>
-                      <Plus size={14} />
-                    </button>
-                  </div>
+      {/* Main Content */}
+      <main className="main-area">
+        {toastMsg && (
+          <div style={{ position: 'fixed', bottom: 16, right: 18, zIndex: 80 }} className="badge">
+            {toastMsg}
+          </div>
+        )}
 
-                  {/* Quick Filters + Sort */}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {(['all', 'pinned', 'favourites', 'archived', 'locked', 'trash'] as const).map((sf) => (
-                      <button
-                        key={sf}
-                        className={`btn ${smartFilter === sf ? 'soft' : ''}`}
-                        style={{ padding: '4px 8px', fontSize: 11.5 }}
-                        onClick={() => setSmartFilter(sf)}
-                      >
-                        {sf.charAt(0).toUpperCase() + sf.slice(1)}
-                      </button>
-                    ))}
-                  </div>
-                  <select
-                    className="input"
-                    style={{ padding: '5px 8px', fontSize: 12 }}
-                    value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value as any)}
-                  >
-                    <option value="pinned_first">Pinned First + Updated</option>
-                    <option value="updated_desc">Date Modified (Newest)</option>
-                    <option value="created_desc">Date Created (Newest)</option>
-                    <option value="alpha_asc">Title A–Z</option>
-                  </select>
-                </div>
-
-                {/* Folders section directly on Notes page */}
-                {section === 'notes' && (
-                  <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <strong style={{ fontSize: 11, color: 'var(--text-muted)' }}>FOLDERS</strong>
-                      {activeFolderId !== undefined && (
-                        <button className="btn" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => setActiveFolderId(undefined)}>
-                          All Notes
-                        </button>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 6 }}>
-                      {folders.map((f) => (
-                        <button
-                          key={f.id}
-                          className={`btn ${activeFolderId === f.id ? 'primary' : ''}`}
-                          style={{ padding: '4px 8px', fontSize: 11.5 }}
-                          onClick={() => setActiveFolderId(activeFolderId === f.id ? undefined : f.id)}
-                        >
-                          <FolderIcon size={12} color={activeFolderId === f.id ? '#fff' : f.colorHex} /> {f.name}
-                        </button>
-                      ))}
-                    </div>
-                    <div style={{ display: 'flex', gap: 5 }}>
-                      <input
-                        className="input"
-                        style={{ padding: '4px 8px', fontSize: 12 }}
-                        placeholder="New folder..."
-                        value={newFolderName}
-                        onChange={(e) => setNewFolderName(e.target.value)}
-                        onKeyDown={async (e) => {
-                          if (e.key === 'Enter' && newFolderName.trim()) {
-                            await createDesktopFolder(newFolderName.trim());
-                            setNewFolderName('');
-                            loadAll();
-                          }
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="scroll-y" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {notes.length === 0 ? (
-                    <div style={{ padding: 16, textAlign: 'center', fontSize: 12.5, color: 'var(--text-muted)' }}>
-                      No items here. Click + to create one offline.
-                    </div>
-                  ) : (
-                    notes.map((n) => (
-                      <button
-                        key={n.id}
-                        className="card"
-                        style={{
-                          textAlign: 'left',
-                          cursor: 'pointer',
-                          borderColor: selectedNote?.id === n.id ? 'var(--accent)' : 'var(--border)',
-                          background: selectedNote?.id === n.id ? 'var(--accent-soft)' : 'var(--surface)',
-                        }}
-                        onClick={() => selectNoteForView(n, false)}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {n.isPinned && <Pin size={12} color="var(--accent)" />}
-                          {n.isLocked && <Lock size={12} color="var(--danger)" />}
-                          <strong style={{ fontSize: 13.5, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {n.isLocked ? 'Locked Note' : n.title || 'Untitled Note'}
-                          </strong>
-                        </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {n.isLocked ? 'Verify identity to view' : n.excerpt || 'Empty note'}
-                        </div>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              <div
-                className="resizer"
-                onMouseDown={() => {
-                  resizingRef.current = true;
-                }}
-              />
-            </>
-          )}
-
-          {/* Dedicated Note Editor / Reader Pane */}
-          <div
-            className="main-pane"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={async (e) => {
-              e.preventDefault();
-              const file = e.dataTransfer.files?.[0];
-              if (!file || !selectedNote) return;
-              const buf = new Uint8Array(await file.arrayBuffer());
-              const savedPath = await window.myspaceDesktop?.saveAttachmentFile(file.name, Array.from(buf));
-              if (savedPath) {
-                setIsEditingNote(true);
-                setDraftBody((prev) => `${prev}\n[Attached File: ${file.name}](${savedPath})`);
-              }
-            }}
-          >
-            {selectedNote ? (
+        {isNotesDomain ? (
+          <div ref={splitContainerRef} className="workspace-split narrow-single-stack">
+            {!focusMode && (
               <>
-                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <button
-                      className={`btn ${isEditingNote ? 'primary' : 'soft'}`}
-                      onClick={() => (isEditingNote ? handleSaveCurrentNote() : setIsEditingNote(true))}
-                    >
-                      {isEditingNote ? (
-                        <>
-                          <Check size={14} /> Done (Ctrl+S)
-                        </>
-                      ) : (
-                        <>
-                          <Edit3 size={14} /> Edit (Ctrl+E)
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        await saveDesktopNote({ ...selectedNote, isPinned: !selectedNote.isPinned });
-                        loadAll();
-                      }}
-                    >
-                      <Pin size={14} color={selectedNote.isPinned ? 'var(--accent)' : undefined} />
-                    </button>
-
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        await saveDesktopNote({ ...selectedNote, isFavourite: !selectedNote.isFavourite });
-                        loadAll();
-                      }}
-                    >
-                      <Heart size={14} color={selectedNote.isFavourite ? '#c25464' : undefined} />
-                    </button>
-
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        const nextRev = !showRevisions;
-                        setShowRevisions(nextRev);
-                        if (nextRev) setRevisions(await listNoteRevisionsDesktop(selectedNote.id));
-                      }}
-                    >
-                      <History size={14} /> History
-                    </button>
-
-                    <button className="btn" onClick={() => setDistractionFree((v) => !v)}>
-                      {distractionFree ? 'Exit Focus' : 'Focus Mode'}
-                    </button>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                    <select
-                      className="input"
-                      style={{ width: 105, padding: '5px 6px', fontSize: 12 }}
-                      value={voiceLang}
-                      onChange={(e) => setVoiceLang(e.target.value as any)}
-                    >
-                      <option value="en-IN">English IN</option>
-                      <option value="hi-IN">Hindi (हिन्दी)</option>
-                      <option value="en-US">English US</option>
-                    </select>
-                    <button
-                      className={`btn ${voiceListening ? 'danger' : 'soft'}`}
-                      onClick={() => startVoiceDictation('note')}
-                      title={voiceStatus || 'Dictate voice into note'}
-                    >
-                      <Mic size={14} /> {voiceListening ? 'Listening...' : 'Voice Type'}
-                    </button>
-                    <button
-                      className="btn danger"
-                      onClick={async () => {
-                        await saveDesktopNote({ ...selectedNote, isDeleted: true });
-                        setSelectedNote(null);
-                        loadAll();
-                      }}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                </div>
-
-                {isEditingNote && (
-                  <div className="toolbar" style={{ padding: '6px 14px', background: 'var(--bg)' }}>
-                    <button className="btn" onClick={() => wrapFormatting('**', '**')}><Bold size={13} /></button>
-                    <button className="btn" onClick={() => wrapFormatting('_', '_')}><Italic size={13} /></button>
-                    <button className="btn" onClick={() => wrapFormatting('<u>', '</u>')}><Underline size={13} /></button>
-                    <button className="btn" onClick={() => wrapFormatting('# ', '')}>H1</button>
-                    <button className="btn" onClick={() => wrapFormatting('• ', '')}><List size={13} /></button>
-                    <button className="btn" onClick={() => wrapFormatting('☐ ', '')}><CheckSquare size={13} /></button>
-                    <button className="btn" onClick={() => wrapFormatting('> ', '')}><Quote size={13} /></button>
-                    <button className="btn" onClick={() => wrapFormatting('`', '`')}><Code size={13} /></button>
-                    {findOpen && (
-                      <input
-                        className="input"
-                        style={{ width: 180, padding: '4px 8px', marginLeft: 'auto' }}
-                        placeholder="Find in note..."
-                        value={findInNote}
-                        onChange={(e) => setFindInNote(e.target.value)}
-                      />
-                    )}
-                  </div>
-                )}
-
-                {voiceStatus && (
-                  <div style={{ padding: '6px 14px', fontSize: 12, color: 'var(--accent)', borderBottom: '1px solid var(--border)' }}>
-                    {voiceStatus}
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
-                  <div className="scroll-y" style={{ padding: '22px 28px', maxWidth: 820, margin: '0 auto', width: '100%' }}>
-                    {isEditingNote ? (
-                      <>
+                <div className="list-pane" style={{ width: `${Math.round(splitRatio * 100)}%` }}>
+                  <div style={{ padding: 10, borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 9, padding: '0 8px' }}>
+                        <Search size={14} color="var(--text-muted)" />
                         <input
-                          className="input"
-                          style={{ fontSize: 22, fontWeight: 700, border: 'none', background: 'transparent', padding: 0, marginBottom: 14 }}
-                          placeholder="Note title..."
-                          value={draftTitle}
-                          onChange={(e) => setDraftTitle(e.target.value)}
+                          ref={searchInputRef}
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Search notes... (Ctrl+K)"
+                          style={{ border: 'none', outline: 'none', background: 'transparent', width: '100%', padding: '7px 0', color: 'var(--text)', fontSize: 13 }}
                         />
-                        <textarea
-                          ref={draftBodyRef}
-                          className="textarea"
-                          style={{
-                            minHeight: '65vh',
-                            border: 'none',
-                            background: 'transparent',
-                            padding: 0,
-                            fontSize: 15,
-                            lineHeight: 1.65,
-                            resize: 'none',
-                          }}
-                          placeholder="Start typing or drop files here to attach..."
-                          value={draftBody}
-                          onChange={(e) => setDraftBody(e.target.value)}
-                        />
-                      </>
-                    ) : (
-                      <div style={{ userSelect: 'text' }}>
-                        <h1 style={{ margin: '0 0 12px', fontSize: 24 }}>{selectedNote.title || 'Untitled Note'}</h1>
-                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 18 }}>
-                          Created: {new Date(selectedNote.createdAt).toLocaleString()} · Updated:{' '}
-                          {new Date(selectedNote.updatedAt).toLocaleString()}
-                        </div>
-                        <div style={{ whiteSpace: 'pre-wrap', fontSize: 15.5, lineHeight: 1.7 }}>
-                          {findInNote.trim()
-                            ? selectedNote.plainText
-                            : selectedNote.plainText || 'No content yet. Click Edit (Ctrl+E) to begin writing.'}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {showRevisions && (
-                    <div style={{ width: 260, borderLeft: '1px solid var(--border)', padding: 12, overflowY: 'auto', background: 'var(--bg)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                        <strong style={{ fontSize: 13 }}>Revision History ({revisions.length})</strong>
-                        <button className="btn" style={{ padding: 4 }} onClick={() => setShowRevisions(false)}><X size={13} /></button>
-                      </div>
-                      {revisions.map((rev) => (
-                        <div key={rev.id} className="card" style={{ marginBottom: 8, padding: 8 }}>
-                          <div style={{ fontSize: 12, fontWeight: 700 }}>{rev.reason.toUpperCase()}</div>
-                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            {new Date(rev.createdAt).toLocaleString()}
-                          </div>
-                          <button
-                            className="btn soft"
-                            style={{ marginTop: 6, padding: '3px 8px', fontSize: 11 }}
-                            onClick={async () => {
-                              try {
-                                const doc = JSON.parse(rev.documentJson);
-                                setDraftTitle(rev.title);
-                                setDraftBody((doc.blocks || []).map((b: any) => (b.spans || []).map((s: any) => s.text).join('')).join('\n'));
-                                setIsEditingNote(true);
-                              } catch {}
-                            }}
-                          >
-                            Restore Version
+                        {searchQuery && (
+                          <button className="btn" style={{ border: 'none', padding: 2 }} onClick={() => setSearchQuery('')}>
+                            <X size={13} />
                           </button>
-                        </div>
+                        )}
+                      </div>
+                      <button className="btn primary" style={{ padding: '6px 10px' }} onClick={() => createNewNote()}>
+                        <Plus size={15} />
+                      </button>
+                    </div>
+
+                    {/* Clean compact filter strip + More Views dropdown */}
+                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {(['all', 'pinned', 'favourites'] as const).map((v) => (
+                        <button
+                          key={v}
+                          className={`chip ${smartView === v ? 'active' : ''}`}
+                          onClick={() => setSmartView(v)}
+                        >
+                          {v[0].toUpperCase() + v.slice(1)}
+                        </button>
                       ))}
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : (
-              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)', flexDirection: 'column', gap: 10 }}>
-                <FileText size={32} color="var(--accent)" />
-                <strong>Select a note or press Ctrl+N to start writing</strong>
-              </div>
-            )}
-          </div>
-        </>
-      ) : section === 'checklists' ? (
-        <div className="scroll-y" style={{ maxWidth: 920 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <h2 style={{ margin: 0 }}>Checklists</h2>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="input"
-                style={{ width: 220 }}
-                placeholder="New checklist title..."
-                value={newChecklistTitle}
-                onChange={(e) => setNewChecklistTitle(e.target.value)}
-                onKeyDown={async (e) => {
-                  if (e.key === 'Enter' && newChecklistTitle.trim()) {
-                    await saveDesktopChecklist({
-                      id: newId('chk'),
-                      title: newChecklistTitle.trim(),
-                      description: '',
-                      categoryId: null,
-                      colorHex: '#B57424',
-                      sortMode: 'manual',
-                      isPinned: false,
-                      linkedNoteId: null,
-                      isSample: false,
-                      items: [],
-                      createdAt: Date.now(),
-                      updatedAt: Date.now(),
-                    });
-                    setNewChecklistTitle('');
-                    loadAll();
-                  }
-                }}
-              />
-              <button
-                className="btn primary"
-                onClick={async () => {
-                  if (!newChecklistTitle.trim()) return;
-                  await saveDesktopChecklist({
-                    id: newId('chk'),
-                    title: newChecklistTitle.trim(),
-                    description: '',
-                    categoryId: null,
-                    colorHex: '#B57424',
-                    sortMode: 'manual',
-                    isPinned: false,
-                    linkedNoteId: null,
-                    isSample: false,
-                    items: [],
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                  });
-                  setNewChecklistTitle('');
-                  loadAll();
-                }}
-              >
-                <Plus size={14} /> Create List
-              </button>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 14, position: 'relative' }}>
-            <div style={{ position: 'relative', flex: 1 }}>
-              <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
-              <input
-                className="input"
-                style={{ paddingLeft: 30 }}
-                placeholder="Search lists or items..."
-                value={chkSearch}
-                onChange={(e) => setChkSearch(e.target.value)}
-              />
-            </div>
-            <div style={{ position: 'relative' }}>
-              <button
-                className={`btn ${chkFilter !== 'all' ? 'soft' : ''}`}
-                onClick={() => {
-                  setChkFilterOpen((v) => !v);
-                  setChkSortOpen(false);
-                }}
-              >
-                <SlidersHorizontal size={14} /> Filter{chkFilter !== 'all' ? ' •' : ''}
-              </button>
-              {chkFilterOpen && (
-                <div className="card" style={{ position: 'absolute', right: 0, top: 38, zIndex: 30, minWidth: 190, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  {(
-                    [
-                      ['all', 'All Lists'],
-                      ['active', 'Active'],
-                      ['completed', 'Completed'],
-                      ['pinned', 'Pinned'],
-                      ['favourite', 'Favourites'],
-                      ['archived', 'Archived'],
-                    ] as const
-                  ).map(([fk, lbl]) => (
-                    <button
-                      key={fk}
-                      className={`btn ${chkFilter === fk ? 'primary' : ''}`}
-                      style={{ justifyContent: 'flex-start' }}
-                      onClick={() => {
-                        setChkFilter(fk);
-                        setChkFilterOpen(false);
-                      }}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                  {chkFilter !== 'all' && (
-                    <button
-                      className="btn soft"
-                      onClick={() => {
-                        setChkFilter('all');
-                        setChkFilterOpen(false);
-                      }}
-                    >
-                      Reset Filter
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div style={{ position: 'relative' }}>
-              <button
-                className="btn"
-                onClick={() => {
-                  setChkSortOpen((v) => !v);
-                  setChkFilterOpen(false);
-                }}
-              >
-                <ArrowUpDown size={14} /> Sort
-              </button>
-              {chkSortOpen && (
-                <div className="card" style={{ position: 'absolute', right: 0, top: 38, zIndex: 30, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  {(
-                    [
-                      ['updated_desc', 'Date Modified'],
-                      ['created_desc', 'Date Created'],
-                      ['alpha_asc', 'Title A–Z'],
-                      ['completion_desc', 'Completion %'],
-                    ] as const
-                  ).map(([sk, lbl]) => (
-                    <button
-                      key={sk}
-                      className={`btn ${chkSortBy === sk ? 'primary' : ''}`}
-                      style={{ justifyContent: 'flex-start' }}
-                      onClick={() => {
-                        setChkSortBy(sk);
-                        setChkSortOpen(false);
-                      }}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: 12 }}>
-            {checklists
-              .filter((cl) => {
-                if (chkFilter === 'archived' && !cl.isArchived) return false;
-                if (chkFilter !== 'archived' && cl.isArchived) return false;
-                const done = cl.items.filter((i) => i.completed).length;
-                const isDone = cl.items.length > 0 && done === cl.items.length;
-                if (chkFilter === 'active' && isDone) return false;
-                if (chkFilter === 'completed' && !isDone) return false;
-                if (chkFilter === 'pinned' && !cl.isPinned) return false;
-                if (chkFilter === 'favourite' && !cl.isFavourite) return false;
-                const q = chkSearch.trim().toLowerCase();
-                if (!q) return true;
-                return (
-                  cl.title.toLowerCase().includes(q) ||
-                  cl.items.some((i) => i.text.toLowerCase().includes(q))
-                );
-              })
-              .sort((a, b) => {
-                if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-                if (chkSortBy === 'created_desc') return b.createdAt - a.createdAt;
-                if (chkSortBy === 'alpha_asc') return a.title.localeCompare(b.title);
-                if (chkSortBy === 'completion_desc') {
-                  const pa = a.items.length ? a.items.filter((i) => i.completed).length / a.items.length : 0;
-                  const pb = b.items.length ? b.items.filter((i) => i.completed).length / b.items.length : 0;
-                  return pb - pa;
-                }
-                return b.updatedAt - a.updatedAt;
-              })
-              .map((cl) => {
-                const doneCount = cl.items.filter((i) => i.completed).length;
-                const pct = cl.items.length ? Math.round((doneCount / cl.items.length) * 100) : 0;
-                const reord = chkReorderId === cl.id;
-                const displayItems =
-                  cl.sortMode === 'completion'
-                    ? [...cl.items].sort((a, b) => Number(a.completed) - Number(b.completed))
-                    : cl.sortMode === 'alpha'
-                    ? [...cl.items].sort((a, b) => a.text.localeCompare(b.text))
-                    : cl.items;
-                return (
-                  <div key={cl.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, position: 'relative' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div>
-                        <strong>{cl.title}</strong>
-                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                          {doneCount}/{cl.items.length} done · {pct}%
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 4 }}>
-                        {reord ? (
-                          <button className="btn soft" style={{ padding: '4px 8px', fontSize: 11.5 }} onClick={() => setChkReorderId(null)}>
-                            Done
-                          </button>
-                        ) : (
-                          <button
-                            className="btn"
-                            style={{ padding: 5 }}
-                            onClick={() => setChkMenuId(chkMenuId === cl.id ? null : cl.id)}
-                          >
-                            <MoreVertical size={15} />
-                          </button>
-                        )}
-                      </div>
+                      <select
+                        className="select"
+                        style={{ width: 'auto', padding: '4px 8px', fontSize: 12, borderRadius: 999 }}
+                        value={['archived', 'hidden', 'locked', 'trash'].includes(smartView) ? smartView : ''}
+                        onChange={(e) => setSmartView((e.target.value || 'all') as any)}
+                      >
+                        <option value="">More views...</option>
+                        <option value="archived">Archived</option>
+                        <option value="hidden">Hidden</option>
+                        <option value="locked">Locked</option>
+                        <option value="trash">Trash</option>
+                      </select>
                     </div>
 
-                    <div style={{ height: 5, borderRadius: 4, background: 'var(--border)', overflow: 'hidden' }}>
-                      <div style={{ height: '100%', width: `${pct}%`, background: cl.colorHex || 'var(--accent)' }} />
-                    </div>
-
-                    {chkMenuId === cl.id && (
-                      <div className="card" style={{ position: 'absolute', right: 12, top: 44, zIndex: 25, minWidth: 185, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <button
-                          className="btn"
-                          style={{ justifyContent: 'flex-start' }}
-                          onClick={async () => {
-                            setChkMenuId(null);
-                            await saveDesktopChecklist({ ...cl, isPinned: !cl.isPinned });
-                            loadAll();
-                          }}
-                        >
-                          {cl.isPinned ? 'Unpin' : 'Pin'}
-                        </button>
-                        <button
-                          className="btn"
-                          style={{ justifyContent: 'flex-start' }}
-                          onClick={async () => {
-                            setChkMenuId(null);
-                            await saveDesktopChecklist({
-                              ...cl,
-                              sortMode: cl.sortMode === 'completion' ? 'manual' : 'completion',
-                            });
-                            loadAll();
-                          }}
-                        >
-                          Sort: {cl.sortMode === 'completion' ? 'Manual Order' : 'Pending First'}
-                        </button>
-                        <button
-                          className="btn"
-                          style={{ justifyContent: 'flex-start' }}
-                          onClick={() => {
-                            setChkMenuId(null);
-                            setChkReorderId(cl.id);
-                          }}
-                        >
-                          Reorder Items
-                        </button>
-                        {doneCount > 0 && (
-                          <button
-                            className="btn"
-                            style={{ justifyContent: 'flex-start' }}
-                            onClick={async () => {
-                              setChkMenuId(null);
-                              await saveDesktopChecklist({
-                                ...cl,
-                                items: cl.items.filter((i) => !i.completed),
-                              });
-                              loadAll();
-                            }}
-                          >
-                            Clear Completed ({doneCount})
-                          </button>
-                        )}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <select
+                        className="select"
+                        style={{ padding: '5px 8px', fontSize: 12 }}
+                        value={sortBy}
+                        onChange={(e) => {
+                          const s = e.target.value as DesktopPreferences['defaultNoteSort'];
+                          setSortBy(s);
+                          updatePrefs({ defaultNoteSort: s });
+                        }}
+                      >
+                        <option value="pinned_first">Sort: Pinned First + Updated</option>
+                        <option value="updated_desc">Modified: Newest First</option>
+                        <option value="updated_asc">Modified: Oldest First</option>
+                        <option value="created_desc">Created: Newest First</option>
+                        <option value="created_asc">Created: Oldest First</option>
+                        <option value="alpha_asc">Title A → Z</option>
+                        <option value="alpha_desc">Title Z → A</option>
+                        <option value="priority_desc">Priority</option>
+                        <option value="recent_accessed">Recently Opened</option>
+                      </select>
+                      {smartView === 'trash' && notes.length > 0 && (
                         <button
                           className="btn danger"
-                          style={{ justifyContent: 'flex-start' }}
-                          onClick={async () => {
-                            setChkMenuId(null);
-                            await deleteDesktopChecklist(cl.id);
-                            loadAll();
+                          style={{ padding: '5px 8px', fontSize: 11.5 }}
+                          onClick={() =>
+                            setConfirmModal({
+                              title: 'Empty Trash?',
+                              message: `Permanently delete all ${notes.length} note(s) in Trash? This cannot be undone.`,
+                              confirmLabel: 'Empty Trash',
+                              danger: true,
+                              onConfirm: async () => {
+                                for (const n of notes) await deleteDesktopNotePermanent(n.id);
+                                setActiveNoteId(null);
+                                setConfirmModal(null);
+                                await loadAll();
+                              },
+                            })
+                          }
+                        >
+                          Empty
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Folders Section */}
+                  {smartView === 'all' && section === 'notes' && (
+                    <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: foldersCollapsed ? 0 : 6 }}>
+                        <button
+                          className="btn"
+                          style={{ border: 'none', padding: 0, fontSize: 11, fontWeight: 700, color: 'var(--text-muted)' }}
+                          onClick={() => setFoldersCollapsed((v) => !v)}
+                        >
+                          {foldersCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />} FOLDERS ({folders.filter((f) => !f.isArchived && !f.isHidden).length})
+                        </button>
+                        {selectedFolderId !== undefined && (
+                          <button className="chip" onClick={() => setSelectedFolderId(undefined)}>
+                            Show All
+                          </button>
+                        )}
+                      </div>
+
+                      {!foldersCollapsed && (
+                        <>
+                          <div style={{ display: 'flex', gap: 5, marginBottom: 6 }}>
+                            <input
+                              className="input"
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                              placeholder="New folder..."
+                              value={newFolderName}
+                              onChange={(e) => setNewFolderName(e.target.value)}
+                              onKeyDown={async (e) => {
+                                if (e.key === 'Enter' && newFolderName.trim()) {
+                                  await createDesktopFolder(newFolderName.trim());
+                                  setNewFolderName('');
+                                  await loadAll();
+                                }
+                              }}
+                            />
+                            <button
+                              className="btn soft"
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                              disabled={!newFolderName.trim()}
+                              onClick={async () => {
+                                if (!newFolderName.trim()) return;
+                                await createDesktopFolder(newFolderName.trim());
+                                setNewFolderName('');
+                                await loadAll();
+                              }}
+                            >
+                              Create
+                            </button>
+                          </div>
+
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                            {folders
+                              .filter((f) => !f.isArchived && !f.isHidden)
+                              .map((f) => (
+                                <button
+                                  key={f.id}
+                                  className={`folder-chip ${selectedFolderId === f.id ? 'active' : ''}`}
+                                  onClick={() => setSelectedFolderId(selectedFolderId === f.id ? undefined : f.id)}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    setContextMenu({ x: e.clientX, y: e.clientY, type: 'folder', folder: f });
+                                  }}
+                                >
+                                  <span style={{ width: 8, height: 8, borderRadius: 99, background: f.colorHex }} />
+                                  {f.name}
+                                </button>
+                              ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Notes List */}
+                  <div className="scroll-y" style={{ padding: 10 }}>
+                    {notes.length === 0 ? (
+                      <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12.5 }}>
+                        No notes in this view. Click + to create one offline.
+                      </div>
+                    ) : (
+                      notes.map((n) => (
+                        <div
+                          key={n.id}
+                          className={`note-item ${n.id === activeNoteId ? 'active' : ''}`}
+                          onClick={() => selectNote(n)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setContextMenu({ x: e.clientX, y: e.clientY, type: 'note', note: n });
                           }}
                         >
-                          Delete List
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                            <strong style={{ fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {n.isPinned ? '📌 ' : ''}{n.isLocked ? '🔒 ' : ''}{n.title || 'Untitled Note'}
+                            </strong>
+                            {n.priority && n.priority !== 'medium' && (
+                              <span className="badge" style={{ fontSize: 10 }}>{n.priority}</span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {n.isLocked ? 'Protected entry' : n.excerpt || 'Empty note'}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                            {new Date(n.updatedAt).toLocaleDateString()}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {/* Draggable Split Resizer */}
+                <div
+                  className={`split-resizer ${draggingSplit ? 'dragging' : ''}`}
+                  onMouseDown={() => setDraggingSplit(true)}
+                  onDoubleClick={() => {
+                    setSplitRatio(0.31);
+                    updatePrefs({ splitRatio: 0.31 });
+                  }}
+                  title="Drag to resize list pane (double-click to reset)"
+                />
+              </>
+            )}
+
+            {/* Right Editor Pane */}
+            <div className="editor-pane">
+              {!activeNote ? (
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)', gap: 10, padding: 24, textAlign: 'center' }}>
+                  <FileText size={38} color="var(--accent)" />
+                  <strong style={{ fontSize: 16, color: 'var(--text)' }}>Select a note or press Ctrl+N to write</strong>
+                  <div style={{ fontSize: 12.5 }}>Works 100% offline · Instant SQLite persistence</div>
+                  <button className="btn primary" onClick={() => createNewNote()}>
+                    <Plus size={14} /> Create Note
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Editor Toolbar */}
+                  <div className="toolbar">
+                    {activeNote.isDeleted ? (
+                      <>
+                        <button
+                          className="btn primary"
+                          onClick={async () => {
+                            await saveDesktopNote({ ...activeNote, isDeleted: false });
+                            await loadAll();
+                            showToast('Note restored from Trash');
+                          }}
+                        >
+                          <RotateCcw size={14} /> Restore Note
                         </button>
+                        <button
+                          className="btn danger"
+                          onClick={() =>
+                            setConfirmModal({
+                              title: 'Delete Permanently?',
+                              message: `Permanently delete "${activeNote.title || 'Untitled Note'}"? This cannot be undone.`,
+                              confirmLabel: 'Delete Permanently',
+                              danger: true,
+                              onConfirm: async () => {
+                                await deleteDesktopNotePermanent(activeNote.id);
+                                setActiveNoteId(null);
+                                setConfirmModal(null);
+                                await loadAll();
+                              },
+                            })
+                          }
+                        >
+                          <Trash2 size={14} /> Delete Forever
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          className={`btn ${isEditingMode ? 'primary' : 'soft'}`}
+                          onClick={async () => {
+                            if (isEditingMode) await saveCurrentNote();
+                            setIsEditingMode((v) => !v);
+                          }}
+                        >
+                          {isEditingMode ? <><Check size={14} /> Done</> : <><Edit3 size={14} /> Edit</>}
+                        </button>
+
+                        {isEditingMode && (
+                          <>
+                            <button className="btn" style={{ padding: '6px 8px' }} disabled={undoStack.length === 0} onClick={() => {
+                              const prev = undoStack[undoStack.length - 1];
+                              if (!prev) return;
+                              setRedoStack((r) => [...r, { title: editTitle, blocks: editBlocks }]);
+                              setUndoStack((u) => u.slice(0, -1));
+                              setEditTitle(prev.title);
+                              setEditBlocks(prev.blocks);
+                            }} title="Undo"><Undo2 size={14} /></button>
+                            <button className="btn" style={{ padding: '6px 8px' }} disabled={redoStack.length === 0} onClick={() => {
+                              const nxt = redoStack[redoStack.length - 1];
+                              if (!nxt) return;
+                              setUndoStack((u) => [...u, { title: editTitle, blocks: editBlocks }]);
+                              setRedoStack((r) => r.slice(0, -1));
+                              setEditTitle(nxt.title);
+                              setEditBlocks(nxt.blocks);
+                            }} title="Redo"><Redo2 size={14} /></button>
+                            <button className="btn" onClick={() => applyFormatToFocused('bold')} title="Bold"><Bold size={14} /></button>
+                            <button className="btn" onClick={() => applyFormatToFocused('italic')} title="Italic"><Italic size={14} /></button>
+                            <button className="btn" onClick={() => applyFormatToFocused('underline')} title="Underline"><Underline size={14} /></button>
+                            <button className="btn" onClick={() => insertBlock('h1')}>H1</button>
+                            <button className="btn" onClick={() => insertBlock('h2')}>H2</button>
+                            <button className="btn" onClick={() => insertBlock('checklist')} title="Add Checklist Block"><CheckSquare size={14} /></button>
+                            <button className="btn" onClick={() => insertBlock('bullet')} title="Bullet"><List size={14} /></button>
+                            <button className="btn" onClick={() => insertBlock('quote')} title="Quote"><Quote size={14} /></button>
+                            <button className="btn" onClick={() => insertBlock('code')} title="Code"><Code size={14} /></button>
+                          </>
+                        )}
+
+                        <button className="btn" disabled={voiceBusy} onClick={runVoiceDictation} title="Windows Voice Dictation">
+                          <Mic size={14} /> {voiceBusy ? 'Listening...' : 'Dictate'}
+                        </button>
+
+                        <button
+                          className="btn"
+                          title="Pin note"
+                          onClick={async () => {
+                            await saveDesktopNote({ ...activeNote, isPinned: !activeNote.isPinned });
+                            await loadAll();
+                          }}
+                        >
+                          <Pin size={14} color={activeNote.isPinned ? 'var(--accent)' : undefined} />
+                        </button>
+                        <button
+                          className="btn"
+                          title="Favourite"
+                          onClick={async () => {
+                            await saveDesktopNote({ ...activeNote, isFavourite: !activeNote.isFavourite });
+                            await loadAll();
+                          }}
+                        >
+                          <Heart size={14} color={activeNote.isFavourite ? '#c94256' : undefined} />
+                        </button>
+
+                        <select
+                          className="select"
+                          style={{ width: 'auto', padding: '5px 8px', fontSize: 12 }}
+                          value={activeNote.folderId ?? ''}
+                          onChange={async (e) => {
+                            await saveDesktopNote({ ...activeNote, folderId: e.target.value || null });
+                            await loadAll();
+                          }}
+                        >
+                          <option value="">No Folder</option>
+                          {folders.filter((f) => !f.isArchived && !f.isHidden).map((f) => (
+                            <option key={f.id} value={f.id}>{f.name}</option>
+                          ))}
+                        </select>
+
+                        <select
+                          className="select"
+                          style={{ width: 'auto', padding: '5px 8px', fontSize: 12 }}
+                          value={activeNote.priority}
+                          onChange={async (e) => {
+                            await saveDesktopNote({ ...activeNote, priority: e.target.value as PriorityLevel });
+                            await loadAll();
+                          }}
+                        >
+                          <option value="low">Low</option>
+                          <option value="medium">Medium</option>
+                          <option value="high">High</option>
+                          <option value="urgent">Urgent</option>
+                        </select>
+
+                        <button className="btn" onClick={openHistory} title="Revision & Conflict History"><History size={14} /></button>
+                        <button className="btn" onClick={() => window.print()} title="Print / PDF"><Printer size={14} /></button>
+                        <button className="btn" onClick={() => setFocusMode((v) => !v)} title="Focus Mode (Ctrl+Shift+F)"><Maximize2 size={14} /></button>
+
+                        <button
+                          className="btn danger"
+                          title="Move to Trash"
+                          onClick={() =>
+                            setConfirmModal({
+                              title: 'Move Note to Trash?',
+                              message: `"${activeNote.title || 'Untitled Note'}" will move to Trash where you can restore it anytime.`,
+                              confirmLabel: 'Move to Trash',
+                              danger: true,
+                              onConfirm: async () => {
+                                await saveDesktopNote({ ...activeNote, isDeleted: true });
+                                setActiveNoteId(null);
+                                setConfirmModal(null);
+                                await loadAll();
+                              },
+                            })
+                          }
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                        <button className="btn primary" onClick={saveCurrentNote}>Save (Ctrl+S)</button>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Note Body Canvas */}
+                  <div className="scroll-y" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {revisionsOpen && (
+                      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <strong>Revision &amp; Conflict History ({revisions.length})</strong>
+                          <button className="btn" onClick={() => setRevisionsOpen(false)}><X size={13} /></button>
+                        </div>
+                        {revisions.length === 0 ? (
+                          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No saved revisions yet.</div>
+                        ) : (
+                          revisions.map((r) => (
+                            <div key={r.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: 8, borderRadius: 8, background: 'var(--surface-inset)' }}>
+                              <div>
+                                <strong>{r.title || 'Snapshot'}</strong>
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{r.reason} · {new Date(r.createdAt).toLocaleString()}</div>
+                              </div>
+                              <button
+                                className="btn soft"
+                                onClick={async () => {
+                                  try {
+                                    const doc = JSON.parse(r.documentJson);
+                                    setEditTitle(r.title);
+                                    setEditBlocks(doc.blocks || []);
+                                    setIsEditingMode(true);
+                                    setRevisionsOpen(false);
+                                    showToast('Restored draft snapshot. Press Save to keep.');
+                                  } catch {}
+                                }}
+                              >
+                                Restore Snapshot
+                              </button>
+                            </div>
+                          ))
+                        )}
                       </div>
                     )}
 
-                    {displayItems.map((it, idx) => (
-                      <div key={it.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                    <div style={{ maxWidth: 820, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      {isEditingMode ? (
                         <input
-                          type="checkbox"
-                          checked={it.completed}
-                          onChange={async () => {
-                            const updated = {
-                              ...cl,
-                              items: cl.items.map((x) => (x.id === it.id ? { ...x, completed: !x.completed } : x)),
-                            };
-                            await saveDesktopChecklist(updated);
-                            loadAll();
+                          value={editTitle}
+                          onChange={(e) => pushHistory(e.target.value, editBlocks)}
+                          placeholder="Note title..."
+                          style={{
+                            border: 'none',
+                            outline: 'none',
+                            background: 'transparent',
+                            fontSize: 24,
+                            fontWeight: 800,
+                            color: 'var(--text)',
                           }}
                         />
-                        <span style={{ flex: 1, textDecoration: it.completed ? 'line-through' : 'none', opacity: it.completed ? 0.65 : 1 }}>
-                          {it.text}
-                        </span>
-                        {reord && (
-                          <div style={{ display: 'flex', gap: 2 }}>
-                            <button
-                              className="btn"
-                              style={{ padding: 3 }}
-                              disabled={idx === 0}
-                              onClick={async () => {
-                                const arr = [...cl.items];
-                                const cur = arr.findIndex((x) => x.id === it.id);
-                                if (cur <= 0) return;
-                                [arr[cur - 1], arr[cur]] = [arr[cur], arr[cur - 1]];
-                                await saveDesktopChecklist({
-                                  ...cl,
-                                  sortMode: 'manual',
-                                  items: arr.map((x, i) => ({ ...x, sortOrder: i })),
-                                });
-                                loadAll();
-                              }}
-                            >
-                              <ArrowUp size={12} />
-                            </button>
-                            <button
-                              className="btn"
-                              style={{ padding: 3 }}
-                              disabled={idx === displayItems.length - 1}
-                              onClick={async () => {
-                                const arr = [...cl.items];
-                                const cur = arr.findIndex((x) => x.id === it.id);
-                                if (cur < 0 || cur >= arr.length - 1) return;
-                                [arr[cur + 1], arr[cur]] = [arr[cur], arr[cur + 1]];
-                                await saveDesktopChecklist({
-                                  ...cl,
-                                  sortMode: 'manual',
-                                  items: arr.map((x, i) => ({ ...x, sortOrder: i })),
-                                });
-                                loadAll();
-                              }}
-                            >
-                              <ArrowDown size={12} />
-                            </button>
-                          </div>
-                        )}
+                      ) : (
+                        <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800 }}>{editTitle || 'Untitled Note'}</h1>
+                      )}
+
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                        <span>{wordStats.words} words · {wordStats.chars} characters</span>
+                        <span>Updated {new Date(activeNote.updatedAt).toLocaleString()}</span>
+                        <span>Mode: {isEditingMode ? 'Editing' : 'Reading (click Edit to modify)'}</span>
                       </div>
-                    ))}
-                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                      <input
-                        className="input"
-                        placeholder="Add item..."
-                        value={newChecklistItemText[cl.id] ?? ''}
-                        onChange={(e) => setNewChecklistItemText((p) => ({ ...p, [cl.id]: e.target.value }))}
-                      />
-                      <button
-                        className="btn"
-                        title="Dictate checklist item"
-                        onClick={() => startVoiceDictation('checklist', cl.id)}
-                      >
-                        <Mic size={13} />
-                      </button>
-                      <button
-                        className="btn soft"
-                        onClick={async () => {
-                          const txt = (newChecklistItemText[cl.id] ?? '').trim();
-                          if (!txt) return;
-                          await saveDesktopChecklist({
-                            ...cl,
-                            items: [
-                              ...cl.items,
-                              {
-                                id: newId('ci'),
-                                listId: cl.id,
-                                section: 'General',
-                                text: txt,
-                                description: '',
-                                completed: false,
-                                priority: 'medium',
-                                colorHex: null,
-                                dueDate: null,
-                                reminderAt: null,
-                                sortOrder: cl.items.length,
-                                createdAt: Date.now(),
-                              },
-                            ],
-                          });
-                          setNewChecklistItemText((p) => ({ ...p, [cl.id]: '' }));
-                          loadAll();
-                        }}
-                      >
-                        + Add
-                      </button>
+
+                      {editBlocks.map((b, idx) => {
+                        const txt = b.spans.map((s) => s.text).join('');
+                        const isHeading = b.type === 'h1' || b.type === 'h2' || b.type === 'h3';
+                        const spanStyle = b.spans[0]?.style;
+                        const styleObj: React.CSSProperties = {
+                          fontWeight: spanStyle?.bold || isHeading ? 700 : 400,
+                          fontStyle: spanStyle?.italic ? 'italic' : 'normal',
+                          textDecoration: spanStyle?.underline ? 'underline' : 'none',
+                          fontSize: b.type === 'h1' ? 21 : b.type === 'h2' ? 18 : b.type === 'h3' ? 16 : 14.5,
+                          fontFamily: b.type === 'code' ? 'Consolas, monospace' : 'inherit',
+                        };
+                        return (
+                          <div key={b.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                            {b.type === 'checklist' && (
+                              <input
+                                type="checkbox"
+                                checked={Boolean(b.checked)}
+                                onChange={async () => {
+                                  const next = editBlocks.map((x, i) => (i === idx ? { ...x, checked: !x.checked } : x));
+                                  pushHistory(editTitle, next);
+                                  if (!isEditingMode) {
+                                    await saveDesktopNote({ ...activeNote, title: editTitle, document: { version: 1, blocks: next } });
+                                    await loadAll();
+                                  }
+                                }}
+                                style={{ marginTop: 6 }}
+                              />
+                            )}
+                            {b.type === 'bullet' && <span style={{ marginTop: 2 }}>•</span>}
+                            {isEditingMode ? (
+                              <textarea
+                                value={txt}
+                                onFocus={() => setFocusedBlockId(b.id)}
+                                onChange={(e) => updateBlockText(idx, e.target.value)}
+                                placeholder={idx === 0 ? 'Start writing...' : ''}
+                                rows={Math.max(1, txt.split('\n').length)}
+                                style={{
+                                  flex: 1,
+                                  border: 'none',
+                                  outline: 'none',
+                                  resize: 'none',
+                                  background: b.type === 'code' ? 'var(--surface-inset)' : 'transparent',
+                                  borderLeft: b.type === 'quote' ? '3px solid var(--accent)' : 'none',
+                                  paddingLeft: b.type === 'quote' ? 12 : b.type === 'code' ? 10 : 0,
+                                  padding: b.type === 'code' ? 8 : undefined,
+                                  borderRadius: b.type === 'code' ? 6 : 0,
+                                  color: 'var(--text)',
+                                  ...styleObj,
+                                }}
+                              />
+                            ) : (
+                              <div
+                                style={{
+                                  flex: 1,
+                                  whiteSpace: 'pre-wrap',
+                                  lineHeight: 1.6,
+                                  background: b.type === 'code' ? 'var(--surface-inset)' : 'transparent',
+                                  borderLeft: b.type === 'quote' ? '3px solid var(--accent)' : 'none',
+                                  paddingLeft: b.type === 'quote' ? 12 : b.type === 'code' ? 10 : 0,
+                                  padding: b.type === 'code' ? 8 : undefined,
+                                  borderRadius: b.type === 'code' ? 6 : 0,
+                                  ...styleObj,
+                                }}
+                              >
+                                {txt || (idx === 0 ? ' ' : '')}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-                );
-              })}
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      ) : section === 'links' ? (
-        <div className="scroll-y" style={{ maxWidth: 840 }}>
-          <h2>Saved Links &amp; Rich Bookmarks</h2>
-          <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-            <input className="input" placeholder="Paste https:// link..." value={newLinkUrl} onChange={(e) => setNewLinkUrl(e.target.value)} />
-            <input className="input" placeholder="Title (optional)..." value={newLinkTitle} onChange={(e) => setNewLinkTitle(e.target.value)} />
-            <button
-              className="btn primary"
-              onClick={async () => {
-                if (!newLinkUrl.trim()) return;
-                const u = newLinkUrl.trim().startsWith('http') ? newLinkUrl.trim() : `https://${newLinkUrl.trim()}`;
-                const domain = new URL(u).hostname.replace(/^www\./, '');
-                await saveDesktopLink({
-                  id: newId('lnk'),
-                  url: u,
-                  domain,
-                  title: newLinkTitle.trim() || domain,
-                  description: '',
-                  personalNote: '',
-                  imageUrl: null,
-                  cachedThumbUri: null,
-                  faviconUrl: null,
-                  categoryId: null,
-                  collectionId: null,
-                  tags: [],
-                  isPinned: false,
-                  isFavourite: false,
-                  isArchived: false,
-                  isHidden: false,
-                  isLocked: false,
-                  isDeleted: false,
-                  fetchedAt: null,
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                });
-                setNewLinkUrl('');
-                setNewLinkTitle('');
-                loadAll();
-              }}
-            >
-              Save Link
-            </button>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 10 }}>
-            {links.map((l) => (
-              <div key={l.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <strong>{l.title}</strong>
-                <div style={{ fontSize: 12, color: 'var(--accent)' }}>{l.domain}</div>
-                <button className="btn soft" style={{ alignSelf: 'flex-start' }} onClick={() => window.myspaceDesktop?.openExternalUrl(l.url)}>
-                  Open Link
+        ) : section === 'checklists' ? (
+          <ChecklistsWorkspace checklists={checklists} onReload={loadAll} />
+        ) : section === 'links' ? (
+          <LinksWorkspace
+            links={links}
+            networkPreviewEnabled={prefs.linkPreviewsNetworkEnabled}
+            onReload={loadAll}
+          />
+        ) : section === 'audio' ? (
+          <AudioWorkspace
+            audioNotes={audioNotes}
+            onReload={loadAll}
+            onCreateNoteFromTranscript={async (tTitle, tText) => {
+              await createNewNote('note', `${tTitle} · Transcript`, tText);
+              setSection('notes');
+            }}
+          />
+        ) : section === 'calendar' ? (
+          <CalendarWorkspace
+            events={events}
+            birthdays={birthdays}
+            notes={notes}
+            checklists={checklists}
+            compactCalendar={prefs.compactCalendar}
+            defaultView={prefs.calendarDefaultView}
+            onToggleCompact={() => updatePrefs({ compactCalendar: !prefs.compactCalendar })}
+            onReload={loadAll}
+            onOpenNote={(nid) => {
+              const target = notes.find((n) => n.id === nid);
+              setSection('notes');
+              if (target) selectNote(target);
+            }}
+          />
+        ) : section === 'birthdays' ? (
+          <BirthdaysWorkspace birthdays={birthdays} onReload={loadAll} />
+        ) : section === 'stickies' ? (
+          <StickiesWorkspace stickies={stickies} onReload={loadAll} />
+        ) : section === 'vault' ? (
+          <VaultPanel />
+        ) : section === 'sync' ? (
+          <SyncPairingPanel onSynced={loadAll} />
+        ) : (
+          <StudioSettingsWorkspace
+            mode={section === 'studio' ? 'studio' : 'settings'}
+            prefs={prefs}
+            onUpdatePrefs={updatePrefs}
+            onOpenSync={() => setSection('sync')}
+            onReload={loadAll}
+          />
+        )}
+      </main>
+
+      {/* Right-Click Context Menu */}
+      {contextMenu && (
+        <div
+          className="context-menu"
+          style={{ left: Math.min(contextMenu.x, winWidth - 210), top: Math.min(contextMenu.y, window.innerHeight - 230) }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {contextMenu.type === 'note' ? (
+            <>
+              <button className="context-item" onClick={async () => { await saveDesktopNote({ ...contextMenu.note, isPinned: !contextMenu.note.isPinned }); setContextMenu(null); await loadAll(); }}>
+                <Pin size={13} /> {contextMenu.note.isPinned ? 'Unpin' : 'Pin to Top'}
+              </button>
+              <button className="context-item" onClick={async () => { await saveDesktopNote({ ...contextMenu.note, isFavourite: !contextMenu.note.isFavourite }); setContextMenu(null); await loadAll(); }}>
+                <Heart size={13} /> {contextMenu.note.isFavourite ? 'Unfavourite' : 'Favourite'}
+              </button>
+              <button className="context-item" onClick={async () => { await saveDesktopNote({ ...contextMenu.note, isArchived: !contextMenu.note.isArchived }); setContextMenu(null); await loadAll(); }}>
+                <FolderIcon size={13} /> {contextMenu.note.isArchived ? 'Unarchive' : 'Archive'}
+              </button>
+              <button className="context-item" onClick={async () => { await saveDesktopNote({ ...contextMenu.note, isHidden: !contextMenu.note.isHidden }); setContextMenu(null); await loadAll(); }}>
+                <EyeOff size={13} /> {contextMenu.note.isHidden ? 'Unhide' : 'Hide Note'}
+              </button>
+              {contextMenu.note.isDeleted ? (
+                <button className="context-item" onClick={async () => { await saveDesktopNote({ ...contextMenu.note, isDeleted: false }); setContextMenu(null); await loadAll(); }}>
+                  <RotateCcw size={13} /> Restore
                 </button>
+              ) : (
+                <button className="context-item danger" onClick={async () => { await saveDesktopNote({ ...contextMenu.note, isDeleted: true }); setContextMenu(null); await loadAll(); }}>
+                  <Trash2 size={13} /> Move to Trash
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                className="context-item"
+                onClick={() => {
+                  setRenamingFolderId(contextMenu.folder.id);
+                  setRenameFolderText(contextMenu.folder.name);
+                  setContextMenu(null);
+                }}
+              >
+                <Edit3 size={13} /> Rename Folder
+              </button>
+              <div style={{ display: 'flex', gap: 6, padding: '6px 10px' }}>
+                {FOLDER_COLORS.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    onClick={async () => {
+                      await updateDesktopFolder(contextMenu.folder.id, { colorHex: hex });
+                      setContextMenu(null);
+                      await loadAll();
+                    }}
+                    style={{ width: 16, height: 16, borderRadius: 99, background: hex, border: '1px solid var(--border)', cursor: 'pointer' }}
+                  />
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
-      ) : section === 'audio' ? (
-        <div className="scroll-y" style={{ maxWidth: 720 }}>
-          <h2>Audio Notes</h2>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <button className={`btn ${recordingAudio ? 'danger' : 'primary'}`} onClick={toggleAudioRecording}>
-              <Mic size={15} /> {recordingAudio ? 'Stop & Save Memo' : 'Record Audio Memo Offline'}
-            </button>
-            {recordingAudio && recStartedAt && (
-              <span className="badge">Recording...</span>
-            )}
-          </div>
-          {audioStatus && (
-            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--danger)' }}>
-              {audioStatus}
-            </div>
+              <button
+                className="context-item danger"
+                onClick={() => {
+                  const target = contextMenu.folder;
+                  setContextMenu(null);
+                  setConfirmModal({
+                    title: 'Delete Folder?',
+                    message: `Remove "${target.name}"? Notes inside will remain safe in All Notes.`,
+                    confirmLabel: 'Delete Folder',
+                    danger: true,
+                    onConfirm: async () => {
+                      await deleteDesktopFolder(target.id);
+                      if (selectedFolderId === target.id) setSelectedFolderId(undefined);
+                      setConfirmModal(null);
+                      await loadAll();
+                    },
+                  });
+                }}
+              >
+                <Trash2 size={13} /> Delete Folder
+              </button>
+            </>
           )}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
-            {audioClips.length === 0 ? (
-              <div className="card" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-                No audio memos recorded yet. Recordings save offline directly to this device.
-              </div>
-            ) : (
-              audioClips.map((c) => (
-                <div key={c.id} className="card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <input
-                      className="input"
-                      style={{ fontWeight: 700, border: 'none', padding: 0, background: 'transparent' }}
-                      value={c.title}
-                      onChange={(e) =>
-                        setAudioClips((prev) =>
-                          prev.map((x) => (x.id === c.id ? { ...x, title: e.target.value } : x)),
-                        )
-                      }
-                      onBlur={async () => {
-                        await renameDesktopAudioNote(c.id, c.title);
-                      }}
-                    />
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                      {Math.max(1, Math.round(c.durationMs / 1000))}s
-                    </span>
-                    <button
-                      className="btn danger"
-                      style={{ padding: 5 }}
-                      onClick={async () => {
-                        await deleteDesktopAudioNote(c.id);
-                        loadAll();
-                      }}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                  <audio controls src={c.audioUri} style={{ width: '100%', marginTop: 8 }} />
-                </div>
-              ))
-            )}
-          </div>
         </div>
-      ) : section === 'calendar' || section === 'birthdays' ? (
-        <div className="scroll-y" style={{ maxWidth: 880, display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2>{section === 'birthdays' ? 'Birthdays' : 'Calendar & Events'}</h2>
-            <button className="btn" onClick={() => setCalCompact((v) => !v)}>
-              View: {calCompact ? 'Compact' : 'Expanded'}
-            </button>
-          </div>
-          <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input className="input" style={{ flex: 2 }} placeholder="Event title..." value={newEvTitle} onChange={(e) => setNewEvTitle(e.target.value)} />
-            <button className="btn" title="Voice input for event" onClick={() => startVoiceDictation('calendar')}>
-              <Mic size={14} />
-            </button>
-            <input className="input" style={{ flex: 1 }} type="date" value={newEvDate} onChange={(e) => setNewEvDate(e.target.value)} />
-            <button
-              className="btn primary"
-              onClick={async () => {
-                if (!newEvTitle.trim()) return;
-                await saveDesktopEvent({
-                  id: newId('evt'),
-                  title: newEvTitle.trim(),
-                  description: '',
-                  dateISO: newEvDate,
-                  timeStart: '09:00',
-                  timeEnd: null,
-                  colorHex: '#B57424',
-                  categoryId: null,
-                  recurrence: 'none',
-                  reminderMinutesBefore: 15,
-                  notificationId: null,
-                  linkedNoteId: null,
-                  attachmentUri: null,
-                  isImportant: false,
-                  isSample: false,
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                });
-                window.myspaceDesktop?.notify('Event Scheduled', `${newEvTitle.trim()} on ${newEvDate}`);
-                setNewEvTitle('');
-                loadAll();
-              }}
-            >
-              + Add Event
-            </button>
-          </div>
-          <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input className="input" style={{ flex: 2 }} placeholder="Person's birthday name..." value={newBdayName} onChange={(e) => setNewBdayName(e.target.value)} />
-            <input className="input" style={{ flex: 1 }} type="date" value={newBdayDate} onChange={(e) => setNewBdayDate(e.target.value)} />
-            <button
-              className="btn soft"
-              onClick={async () => {
-                if (!newBdayName.trim()) return;
-                await saveDesktopBirthday({
-                  id: newId('bday'),
-                  personName: newBdayName.trim(),
-                  birthDateISO: newBdayDate,
-                  relationship: '',
-                  photoUri: null,
-                  note: '',
-                  reminderOffsets: [0, 1440],
-                  notificationIds: [],
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                });
-                setNewBdayName('');
-                loadAll();
-              }}
-            >
-              + Save Birthday
-            </button>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <div className="card">
-              <strong>Scheduled Events ({events.length})</strong>
-              {events.map((ev) => (
-                <div key={ev.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
-                  <div style={{ fontWeight: 600 }}>{ev.title}</div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{ev.dateISO}</div>
-                </div>
-              ))}
+      )}
+
+      {/* Rename Folder Modal */}
+      {renamingFolderId && (
+        <div className="modal-backdrop" onClick={() => setRenamingFolderId(null)}>
+          <form
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await updateDesktopFolder(renamingFolderId, { name: renameFolderText });
+              setRenamingFolderId(null);
+              await loadAll();
+            }}
+          >
+            <strong>Rename Folder</strong>
+            <input className="input" value={renameFolderText} onChange={(e) => setRenameFolderText(e.target.value)} autoFocus required />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setRenamingFolderId(null)}>Cancel</button>
+              <button type="submit" className="btn primary">Save</button>
             </div>
-            <div className="card">
-              <strong>Birthdays ({birthdays.length})</strong>
-              {birthdays.map((b) => (
-                <div key={b.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
-                  <div style={{ fontWeight: 600 }}>{b.personName}</div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{b.birthDateISO}</div>
-                </div>
-              ))}
-            </div>
-          </div>
+          </form>
         </div>
-      ) : section === 'stickies' ? (
-        <div className="scroll-y">
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 14 }}>
-            <h2>Desktop Sticky Notes</h2>
-            <button
-              className="btn primary"
-              onClick={async () => {
-                await saveDesktopSticky({
-                  id: newId('stk'),
-                  title: 'Quick Sticky',
-                  content: 'Click inside to jot a thought...',
-                  colorHex: '#FFF3B0',
-                  bgStyle: 'matte',
-                  size: 'medium',
-                  isPinned: false,
-                  isChecklist: false,
-                  checklistRows: [],
-                  isCollapsed: false,
-                  posX: 16,
-                  posY: 16,
-                  zIndex: 1,
-                  isSample: false,
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                });
-                loadAll();
-              }}
-            >
-              + New Sticky
-            </button>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
-            {stickies.map((st) => (
-              <div key={st.id} className="card" style={{ background: st.colorHex, color: '#221d15' }}>
-                <strong>{st.title || 'Sticky Note'}</strong>
-                <p style={{ fontSize: 13 }}>{st.content}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : section === 'vault' ? (
-        <VaultPanel />
-      ) : section === 'sync' ? (
-        <SyncPairingPanel onSynced={loadAll} />
-      ) : (
-        <div className="scroll-y" style={{ maxWidth: 680 }}>
-          <h2>{section === 'studio' ? 'MySpace Desktop Studio' : 'Settings'}</h2>
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>Theme Mode</span>
-              <button className="btn soft" onClick={() => setThemeMode((t) => (t === 'light' ? 'dark' : 'light'))}>
-                {themeMode === 'light' ? 'Switch to Dark' : 'Switch to Light'}
+      )}
+
+      {/* Confirmation Modal */}
+      {confirmModal && (
+        <div className="modal-backdrop" onClick={() => setConfirmModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <strong style={{ fontSize: 16 }}>{confirmModal.title}</strong>
+            <div style={{ fontSize: 13.5, color: 'var(--text-muted)' }}>{confirmModal.message}</div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button className="btn" onClick={() => setConfirmModal(null)}>Cancel</button>
+              <button
+                className={`btn ${confirmModal.danger ? 'danger-solid' : 'primary'}`}
+                onClick={confirmModal.onConfirm}
+              >
+                {confirmModal.confirmLabel}
               </button>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>Quick Capture Floating Window (Ctrl+Alt+N)</span>
-              <button className="btn primary" onClick={() => window.myspaceDesktop?.openQuickCapture()}>
-                Open Quick Capture
-              </button>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              Shortcuts: Ctrl+N New Note · Ctrl+K Search · Ctrl+E Read/Edit · Ctrl+S Save · Ctrl+\ Sidebar · Ctrl+Shift+F Focus Mode · F11 Fullscreen
             </div>
           </div>
         </div>

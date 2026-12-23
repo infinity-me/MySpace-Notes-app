@@ -1626,6 +1626,14 @@ const withVellumWidgets = (config) => {
       });
     }
 
+    // Enforce HTTPS-strict network_security_config (LAN P2P uses scoped private socket) & adaptive orientation
+    app.$ = app.$ || {};
+    app.$['android:networkSecurityConfig'] = '@xml/network_security_config';
+    const mainActForOrient = app.activity.find((a) => a.$?.['android:name'] === '.MainActivity');
+    if (mainActForOrient?.$) {
+      mainActForOrient.$['android:screenOrientation'] = 'unspecified';
+    }
+
     // 1c. Register Google OAuth reversed client ID scheme on MainActivity when configured
     const gClient = String(mod.extra?.googleAndroidClientId || '').trim();
     if (gClient.endsWith('.apps.googleusercontent.com')) {
@@ -1896,6 +1904,20 @@ function applyAndroidWidgetsAndNatives(projectRoot, androidRoot) {
   fs.writeFileSync(path.join(speechDir, 'MySpaceSpeechModule.kt'), generateSpeechModuleKt());
   fs.writeFileSync(path.join(baseKotlinDir, 'MySpaceNativePackage.kt'), generateNativePackageKt());
   fs.writeFileSync(path.join(xmlDir, 'autofill_service_config.xml'), generateAutofillServiceXml());
+  fs.writeFileSync(
+    path.join(xmlDir, 'network_security_config.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false" />
+  <debug-overrides>
+    <trust-anchors>
+      <certificates src="system" />
+      <certificates src="user" />
+    </trust-anchors>
+  </debug-overrides>
+</network-security-config>
+`,
+  );
 
   fs.writeFileSync(
     path.join(drawableDir, 'splashscreen.xml'),

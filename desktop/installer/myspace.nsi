@@ -5,7 +5,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !define APP_NAME "MySpace Notes"
-!define APP_VERSION "2.1.0"
+!define APP_VERSION "2.2.0"
 !define APP_PUBLISHER "MySpace Notes"
 !define APP_EXE "MySpaceNotes.exe"
 !define UNINST_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MySpaceNotes"
@@ -18,9 +18,9 @@ InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
 RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
-SetCompressor /SOLID lzma
+SetCompressor lzma
 
-VIProductVersion "2.1.0.0"
+VIProductVersion "2.2.0.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "MySpace Notes & Vault Setup"

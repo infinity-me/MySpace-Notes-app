@@ -23,6 +23,7 @@ import {
 } from './desktopDb';
 import { decryptVaultJson, encryptVaultJson } from './desktopCrypto';
 import { randomBytesPortable, bytesToHex } from '@shared/sync/deviceIdentity';
+import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 
 export function newId(prefix: string): string {
   return `${prefix}_${bytesToHex(randomBytesPortable(6))}`;
@@ -97,13 +98,17 @@ export async function listDesktopFolders(): Promise<Folder[]> {
   });
 }
 
-export async function createDesktopFolder(name: string, colorHex = '#B57424'): Promise<Folder> {
+export async function createDesktopFolder(
+  name: string,
+  colorHex = '#B57424',
+  parentId: string | null = null,
+): Promise<Folder> {
   const db = await getDesktopDatabase();
   const now = Date.now();
   const folder: Folder = {
     id: newId('fld'),
     name: name.trim() || 'New Folder',
-    parentId: null,
+    parentId,
     colorHex,
     icon: 'folder',
     isPrivate: false,
@@ -116,15 +121,51 @@ export async function createDesktopFolder(name: string, colorHex = '#B57424'): P
   };
   db.run(
     `INSERT INTO folders (id, name, parent_id, color_hex, icon, is_private, is_archived, is_hidden, is_favourite, sort_order, created_at, updated_at)
-     VALUES (?, ?, NULL, ?, 'folder', 0, 0, 0, 0, 0, ?, ?)`,
-    [folder.id, folder.name, folder.colorHex, now, now],
+     VALUES (?, ?, ?, ?, 'folder', 0, 0, 0, 0, 0, ?, ?)`,
+    [folder.id, folder.name, parentId, folder.colorHex, now, now],
   );
   await recordDesktopMutation('folder', folder.id, 'upsert', folder as unknown as Record<string, unknown>);
   return folder;
 }
 
+export async function updateDesktopFolder(
+  id: string,
+  patch: Partial<Pick<Folder, 'name' | 'colorHex' | 'parentId' | 'isArchived' | 'isHidden' | 'isFavourite' | 'sortOrder'>>,
+): Promise<void> {
+  const db = await getDesktopDatabase();
+  const existing = (await listDesktopFolders()).find((f) => f.id === id);
+  if (!existing) return;
+  const updated: Folder = {
+    ...existing,
+    ...patch,
+    name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+    updatedAt: Date.now(),
+  };
+  db.run(
+    `INSERT OR REPLACE INTO folders (
+      id, name, parent_id, color_hex, icon, is_private, is_archived, is_hidden, is_favourite, sort_order, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      updated.id,
+      updated.name,
+      updated.parentId,
+      updated.colorHex,
+      updated.icon,
+      updated.isPrivate ? 1 : 0,
+      updated.isArchived ? 1 : 0,
+      updated.isHidden ? 1 : 0,
+      updated.isFavourite ? 1 : 0,
+      updated.sortOrder,
+      updated.createdAt,
+      updated.updatedAt,
+    ],
+  );
+  await recordDesktopMutation('folder', updated.id, 'upsert', updated as unknown as Record<string, unknown>);
+}
+
 export async function deleteDesktopFolder(id: string): Promise<void> {
   const db = await getDesktopDatabase();
+  db.run('UPDATE folders SET parent_id = NULL WHERE parent_id = ?', [id]);
   db.run('UPDATE notes SET folder_id = NULL WHERE folder_id = ?', [id]);
   db.run('DELETE FROM folders WHERE id = ?', [id]);
   await recordDesktopMutation('folder', id, 'delete', { id });
@@ -135,7 +176,7 @@ export async function listDesktopNotes(filter: {
   kind?: NoteKind | 'all';
   smartView?: 'all' | 'pinned' | 'favourites' | 'archived' | 'hidden' | 'locked' | 'trash';
   folderId?: string | null;
-  sortBy?: 'pinned_first' | 'updated_desc' | 'updated_asc' | 'created_desc' | 'created_asc' | 'alpha_asc' | 'alpha_desc';
+  sortBy?: 'pinned_first' | 'updated_desc' | 'updated_asc' | 'created_desc' | 'created_asc' | 'alpha_asc' | 'alpha_desc' | 'priority_desc' | 'recent_accessed';
 }): Promise<DesktopNoteRow[]> {
   const db = await getDesktopDatabase();
   const where: string[] = [];
@@ -194,6 +235,10 @@ export async function listDesktopNotes(filter: {
       ? 'created_at ASC'
       : filter.sortBy === 'updated_asc'
       ? 'updated_at ASC'
+      : filter.sortBy === 'recent_accessed'
+      ? 'last_accessed_at DESC, updated_at DESC'
+      : filter.sortBy === 'priority_desc'
+      ? "CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC, updated_at DESC"
       : 'is_pinned DESC, updated_at DESC';
 
   const sql = `SELECT * FROM notes WHERE ${where.join(' AND ')} ORDER BY ${orderSql}`;
@@ -244,8 +289,9 @@ export async function saveDesktopNote(note: Partial<DesktopNoteRow> & { id?: str
   const identity = await getOrCreateDesktopIdentity();
   const now = Date.now();
   const id = note.id ?? newId('note');
-  const existing = db.exec('SELECT created_at FROM notes WHERE id = ?', [id]);
+  const existing = db.exec('SELECT created_at, is_deleted FROM notes WHERE id = ?', [id]);
   const createdAt = existing[0]?.values?.[0]?.[0] ? Number(existing[0].values[0][0]) : now;
+  const wasDeleted = Boolean(existing[0]?.values?.[0]?.[1]);
 
   const doc: RichDocument = note.document ?? {
     version: 1,
@@ -324,13 +370,15 @@ export async function saveDesktopNote(note: Partial<DesktopNoteRow> & { id?: str
     [newId('rev'), saved.id, saved.title, JSON.stringify(saved.document), now, identity.deviceId, now],
   );
 
-  await recordDesktopMutation('note', saved.id, saved.isDeleted ? 'delete' : 'upsert', {
+  const opType = saved.isDeleted ? 'delete' : wasDeleted ? 'restore' : 'upsert';
+  await recordDesktopMutation('note', saved.id, opType, {
     kind: saved.kind,
     title: saved.isLocked ? 'Locked Note' : saved.title,
     excerpt: saved.isLocked ? '' : saved.excerpt,
     documentJson: saved.isLocked ? '' : JSON.stringify(saved.document),
     plainText: saved.isLocked ? '' : saved.plainText,
     folderId: saved.folderId,
+    colorHex: saved.colorHex,
     isPinned: saved.isPinned,
     isFavourite: saved.isFavourite,
     isArchived: saved.isArchived,
@@ -343,6 +391,13 @@ export async function saveDesktopNote(note: Partial<DesktopNoteRow> & { id?: str
   });
 
   return saved;
+}
+
+export async function deleteDesktopNotePermanent(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM note_revisions WHERE note_id = ?', [id]);
+  db.run('DELETE FROM notes WHERE id = ?', [id]);
+  await recordDesktopMutation('note', id, 'delete', { id });
 }
 
 export async function listNoteRevisionsDesktop(noteId: string): Promise<NoteRevisionRecord[]> {
@@ -545,6 +600,12 @@ export async function saveDesktopLink(link: SavedLinkRecord): Promise<void> {
     ],
   );
   await recordDesktopMutation('saved_link', link.id, 'upsert', { ...link, updatedAt: now });
+}
+
+export async function deleteDesktopLink(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('UPDATE saved_links SET is_deleted = 1, updated_at = ? WHERE id = ?', [Date.now(), id]);
+  await recordDesktopMutation('saved_link', id, 'delete', { id });
 }
 
 export async function listDesktopEvents(): Promise<CalendarEvent[]> {
@@ -810,45 +871,231 @@ export async function saveDesktopVaultCredential(params: {
     ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
     [id, computedTitle, params.category ?? 'websites', enc, folderName, now, now],
   );
-  await persistDesktopDb();
+  await recordDesktopMutation('vault_entry', id, 'upsert', {
+    id,
+    title: computedTitle,
+    category: params.category ?? 'websites',
+    folderName,
+    isFavourite: false,
+    encryptedPayload: enc,
+    createdAt: now,
+    updatedAt: now,
+  });
 }
 
-export async function loadDesktopSettings(): Promise<{
+export async function deleteDesktopVaultCredential(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM vault_items WHERE id = ?', [id]);
+  await persistDesktopDb();
+  await recordDesktopMutation('vault_entry', id, 'delete', { id });
+}
+
+export async function deleteDesktopEvent(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM calendar_events WHERE id = ?', [id]);
+  await recordDesktopMutation('calendar_event', id, 'delete', { id });
+}
+
+export async function deleteDesktopBirthday(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM birthdays WHERE id = ?', [id]);
+  await recordDesktopMutation('birthday', id, 'delete', { id });
+}
+
+export async function deleteDesktopSticky(id: string): Promise<void> {
+  const db = await getDesktopDatabase();
+  db.run('DELETE FROM sticky_notes WHERE id = ?', [id]);
+  await recordDesktopMutation('sticky', id, 'delete', { id });
+}
+
+export async function updateDesktopNotePriority(id: string, priority: PriorityLevel): Promise<void> {
+  const all = await listDesktopNotes({});
+  const target = all.find((n) => n.id === id);
+  if (target) {
+    await saveDesktopNote({ ...target, priority });
+  }
+}
+
+export interface DesktopPreferences {
   themeMode: 'light' | 'dark';
+  accentId: 'amber' | 'lavender' | 'sage' | 'rose' | 'cobalt';
   sidebarCollapsed: boolean;
   splitRatio: number;
   compactCalendar: boolean;
+  calendarDefaultView: 'monthly' | 'weekly' | 'daily' | 'agenda';
+  noteOpenMode: 'read' | 'edit' | 'last';
+  defaultNoteSort: 'pinned_first' | 'updated_desc' | 'updated_asc' | 'created_desc' | 'created_asc' | 'alpha_asc' | 'alpha_desc' | 'priority_desc' | 'recent_accessed';
+  fontScale: number;
+  cornerRadius: number;
+  density: 'compact' | 'balanced' | 'spacious';
+  syncMode: 'hybrid' | 'wifi' | 'drive' | 'disabled';
+  syncVaultOptIn: boolean;
+  linkPreviewsNetworkEnabled: boolean;
+  lastSyncedAt: number | null;
   studioConfig: Partial<StudioLayoutConfig>;
-}> {
+}
+
+export const DEFAULT_DESKTOP_PREFS: DesktopPreferences = {
+  themeMode: 'light',
+  accentId: 'amber',
+  sidebarCollapsed: false,
+  splitRatio: 0.31,
+  compactCalendar: true,
+  calendarDefaultView: 'monthly',
+  noteOpenMode: 'read',
+  defaultNoteSort: 'pinned_first',
+  fontScale: 1,
+  cornerRadius: 12,
+  density: 'balanced',
+  syncMode: 'disabled',
+  syncVaultOptIn: false,
+  linkPreviewsNetworkEnabled: true,
+  lastSyncedAt: null,
+  studioConfig: {},
+};
+
+export async function loadDesktopSettings(): Promise<DesktopPreferences> {
   const db = await getDesktopDatabase();
   const res = db.exec('SELECT value_json FROM app_settings WHERE key = ?', ['desktop_prefs_v2']);
   if (!res[0]?.values?.[0]?.[0]) {
-    return {
-      themeMode: 'light',
-      sidebarCollapsed: false,
-      splitRatio: 0.32,
-      compactCalendar: true,
-      studioConfig: {},
-    };
+    return { ...DEFAULT_DESKTOP_PREFS };
   }
   try {
-    return JSON.parse(String(res[0].values[0][0]));
+    return { ...DEFAULT_DESKTOP_PREFS, ...JSON.parse(String(res[0].values[0][0])) };
   } catch {
-    return {
-      themeMode: 'light',
-      sidebarCollapsed: false,
-      splitRatio: 0.32,
-      compactCalendar: true,
-      studioConfig: {},
-    };
+    return { ...DEFAULT_DESKTOP_PREFS };
   }
 }
 
-export async function saveDesktopSettings(prefs: Record<string, unknown>): Promise<void> {
+export async function saveDesktopSettings(prefs: Partial<DesktopPreferences>): Promise<DesktopPreferences> {
   const db = await getDesktopDatabase();
+  const current = await loadDesktopSettings();
+  const merged = { ...current, ...prefs };
   db.run('INSERT OR REPLACE INTO app_settings (key, value_json) VALUES (?, ?)', [
     'desktop_prefs_v2',
-    JSON.stringify(prefs),
+    JSON.stringify(merged),
   ]);
   await persistDesktopDb();
+  return merged;
+}
+
+export async function exportDesktopBackupZip(): Promise<{ bytes: Uint8Array; fileName: string }> {
+  const [notes, folders, checklists, events, birthdays, stickies, links, audio] = await Promise.all([
+    listDesktopNotes({}),
+    listDesktopFolders(),
+    listDesktopChecklists(),
+    listDesktopEvents(),
+    listDesktopBirthdays(),
+    listDesktopStickies(),
+    listDesktopLinks(),
+    listDesktopAudioNotes(),
+  ]);
+  const payload = {
+    version: '2.2.0',
+    exportedAt: Date.now(),
+    notes,
+    folders,
+    checklists,
+    events,
+    birthdays,
+    stickies,
+    links,
+    audio,
+  };
+  const zipBytes = zipSync(
+    {
+      'manifest.json': strToU8(
+        JSON.stringify(
+          {
+            format: 'myspace-desktop-zip-v2',
+            appName: 'MySpace Desktop',
+            appVersion: '2.2.0',
+            exportedAt: payload.exportedAt,
+            counts: {
+              notes: notes.length,
+              folders: folders.length,
+              checklists: checklists.length,
+              events: events.length,
+              birthdays: birthdays.length,
+              links: links.length,
+            },
+          },
+          null,
+          2,
+        ),
+      ),
+      'myspace-data.json': strToU8(JSON.stringify(payload)),
+    },
+    { level: 6 },
+  );
+  const fileName = `MySpace-Backup-${new Date().toISOString().slice(0, 10)}.zip`;
+  return { bytes: zipBytes, fileName };
+}
+
+export async function importDesktopBackupZip(rawBytes: Uint8Array): Promise<{ imported: number }> {
+  const entries = unzipSync(rawBytes);
+  const dataBuf = entries['myspace-data.json'] || entries['data/notes.json'] || entries['backup.json'];
+  if (!dataBuf) {
+    throw new Error('This archive does not contain a valid MySpace backup payload.');
+  }
+  const parsed = JSON.parse(strFromU8(dataBuf)) as Record<string, any>;
+  let imported = 0;
+
+  if (Array.isArray(parsed.folders)) {
+    for (const f of parsed.folders) {
+      if (f?.name) {
+        await createDesktopFolder(String(f.name), String(f.colorHex || '#B57424'), f.parentId ?? null);
+        imported++;
+      }
+    }
+  }
+  if (Array.isArray(parsed.notes)) {
+    for (const n of parsed.notes) {
+      if (n?.id) {
+        await saveDesktopNote(n);
+        imported++;
+      }
+    }
+  }
+  if (Array.isArray(parsed.checklists)) {
+    for (const c of parsed.checklists) {
+      if (c?.id) {
+        await saveDesktopChecklist(c);
+        imported++;
+      }
+    }
+  }
+  if (Array.isArray(parsed.events)) {
+    for (const e of parsed.events) {
+      if (e?.id) {
+        await saveDesktopEvent(e);
+        imported++;
+      }
+    }
+  }
+  if (Array.isArray(parsed.birthdays)) {
+    for (const b of parsed.birthdays) {
+      if (b?.id) {
+        await saveDesktopBirthday(b);
+        imported++;
+      }
+    }
+  }
+  if (Array.isArray(parsed.links)) {
+    for (const l of parsed.links) {
+      if (l?.url) {
+        await saveDesktopLink(l);
+        imported++;
+      }
+    }
+  }
+  if (Array.isArray(parsed.stickies)) {
+    for (const s of parsed.stickies) {
+      if (s?.id) {
+        await saveDesktopSticky(s);
+        imported++;
+      }
+    }
+  }
+  return { imported };
 }
